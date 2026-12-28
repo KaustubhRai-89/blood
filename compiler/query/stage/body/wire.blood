@@ -191,55 +191,12 @@ pub fn body_or_site(g: blood.cfg.Cfg, site: blood.Site) -> blood.Site {
     if site is blood.Site.Whole { body_root_site(g) } else { site }
 }
 
-/// Collects `(slot, param)` pairs for called slots whose settled `FactsSig` carries a proved
-/// `job_once_param`. Allocates nothing when no callee is `JobOnce`.
-priv fn body_callee_job_once(callees: [Option<blood.FactsSig>]) -> Vec<(u16, u32)> {
-    let out: Vec<(u16, u32)> = []
-    for i in 0..callees.len() {
-        if callees[i] is .Some(sig) && sig.job_once_param is .Some(param) {
-            out.push((i.to_u16(), param))
-        }
-    }
-    out
-}
-
-/// Whether `g` may carry or derive `ForkRole.JobOnce` when planned as a concrete unit.
-priv fn body_has_job_param(g: blood.cfg.Cfg) -> bool {
-    if g.header.fork_role is .JobOnce { return true }
-    let np = g.header.param_count.to_u64()
-    if np > g.locals.rows.len() { return false }
-    for i in 0..np {
-        let ti = blood.Ordinal.index(g.locals.rows[i].ty)
-        if ti < g.types.nodes.len()
-            && g.types.nodes[ti] is .Closure { params, ret, forwards_fails }
-            && params.is_empty() && !forwards_fails
-        {
-            let ri = blood.Ordinal.index(ret)
-            if ri < g.types.nodes.len() && g.types.nodes[ri] is .Unit { return true }
-        }
-    }
-    false
-}
-
-/// Records a planned concrete unit's proved `JobOnce` parameter on `sig` and refreshes its hash.
-priv fn body_stamp_job_once(mut sig: blood.FactsSig, role: compiler.ForkRole) {
-    if role is .JobOnce { param } && sig.job_once_param != .Some(param) {
-        sig.job_once_param = .Some(param)
-        sig.hash = blood.own.sig_hash(sig)
-    }
-}
-
 /// Plan one decided body. `root` is the body's root expression (`body_root_site`), taken while its
 /// graph was at hand: a lower refusal with no position of its own names it. The result keeps the
 /// BIR function the unit's body packs, for a caller that reads it before the bytes are stored.
-pub fn body_plan_unit(
-    root: blood.Site, checked: blood.own.CheckedBody, args: Vec<blood.TyTree>, env: blood.Sigs,
-    timed: bool = false, callee_job_once: Vec<(u16, u32)> = [],
-) -> std.Result<blood.link.PlanUnitResult, ConductFault> {
+pub fn body_plan_unit(root: blood.Site, checked: blood.own.CheckedBody, args: Vec<blood.TyTree>, env: blood.Sigs, timed: bool = false) -> std.Result<blood.link.PlanUnitResult, ConductFault> {
     try {
-        std.Result.Ok {
-            value: blood.link.plan_unit(checked, args, env, timed, callee_job_once)?,
-        }
+        std.Result.Ok { value: blood.link.plan_unit(checked, args, env, timed)? }
     } catch {
         blood.Unsupported { feature, site, rule } => std.Result.Err { error: body_lower_gap(root, blood.Unsupported { feature, site, rule }) }
         std.Malformed { at } => std.Result.Err { error: ConductFault.Malformed { stage: FaultStage.Lower, at } }

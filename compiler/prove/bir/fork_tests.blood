@@ -1444,47 +1444,19 @@ test "fork verifier: is_valid_fork_candidate accepts valid Sink/JobOnce and reje
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_W_U64))
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_C_U64))
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_OPEN))
-    // infer_job_once_param derives at-most-once helpers without trusting RtJobParts or unknown
-    // callees; is_std_tasks_rt_sink_name shares OWN_CD_RT_SINK_SYMS.
+    // is_std_tasks_rt_sink_name shares OWN_CD_RT_SINK_SYMS for the two vouched RtJobParts sinks.
     assert is_std_tasks_rt_sink_name("std.tasks.pool_fork_id")
     assert is_std_tasks_rt_sink_name("std.tasks.blocking_fork_id")
     assert !is_std_tasks_rt_sink_name("std.tasks.det_fork_id")
+    assert !is_std_tasks_rt_sink_name("std.tasks.fiber_spawn")
     assert !is_std_tasks_rt_sink_name("std.tasks.other_parts")
-    let ord_ok = compiler.BirFunction { fork_role: .Ordinary, ..jo_ok.clone() }
-    let ord_dup = compiler.BirFunction { fork_role: .Ordinary, ..jo_dup.clone() }
-    let ord_parts = ft_mk_fn(m, FT_F_ORD_JOB, .Ordinary, [ft_param(0, FT_T_JOB, .Read)],
-        FT_T_UNIT, [FT_T_JOB, FT_T_PARTS, FT_T_UNIT], [vt_blk(0, [
-            ft_ld(0, 0), vt_inst(.RtJobParts { dst: 1, src: 0 }),
-            vt_inst(.Const { dst: 2, value: .Unit }),
-        ], ft_ret(2))])
-    let ord_fwd = ft_mk_fn(m, FT_F_ORD_JOB, .Ordinary, [ft_param(0, FT_T_JOB, .Read)],
-        FT_T_UNIT, [FT_T_UNIT], [vt_blk(0, [
-            ft_call(0, FT_F_JO0, [ft_bp(0)]),
-        ], ft_ret(0))])
-    let ord_two = ft_mk_fn(m, FT_F_JO2, .Ordinary, [
-        ft_param(0, FT_T_JOB, .Read), ft_param(1, FT_T_JOB, .Read),
-    ], FT_T_UNIT, [FT_T_JOB, FT_T_JOB, FT_T_UNIT, FT_T_UNIT, FT_T_UNIT], [vt_blk(0, [
-        ft_ld(0, 0), ft_cf(2, 0), ft_cf(3, 0), ft_ld(1, 1), ft_cf(4, 1),
-    ], ft_ret(4))])
-    assert infer_job_once_param(m_bare, ord_ok) == .Some(0u32)
-    assert infer_job_once_param(m_bare, ord_dup) is .None
-    assert infer_job_once_param(m_bare, ord_parts) is .None
-    assert infer_job_once_param(m_bare, ord_fwd) is .None
-    let known_ok: Vec<(u32, u32)> = [(FT_F_JO0, 0u32)]
-    let known_bad: Vec<(u32, u32)> = [(FT_F_JO0, 1u32)]
-    assert infer_job_once_param(m_bare, ord_fwd, known_ok.view_of()) == .Some(0u32)
-    assert infer_job_once_param(m_bare, ord_fwd, known_bad.view_of()) is .None
-    assert infer_job_once_param(m_bare, ord_two) == .Some(1u32)
-    // An earlier parameter blocked only on an absent callee header stays `.None` until proved
-    // rather than skipping to a later parameter that a subsequent SCC round could overwrite.
-    let ord_fwd_two = ft_mk_fn(m, FT_F_JO2, .Ordinary, [
-        ft_param(0, FT_T_JOB, .Read), ft_param(1, FT_T_JOB, .Read),
-    ], FT_T_UNIT, [FT_T_UNIT, FT_T_JOB, FT_T_UNIT], [vt_blk(0, [
-        ft_call(0, FT_F_JO0, [ft_bp(0)]), ft_ld(1, 1), ft_cf(2, 1),
-    ], ft_ret(2))])
-    assert infer_job_once_param(m_bare, ord_fwd_two) is .None
-    assert infer_job_once_param(m_bare, ord_fwd_two, known_ok.view_of()) == .Some(0u32)
-    assert infer_job_once_param(m_bare, jo_ok) is .None
+    // Direct BIR Sink -> Sink delegation at argument 1 is accepted (self-call stays rejected).
+    let sk_deleg = ft_mk_fn(m, FT_F_PARENT, .Sink,
+        [ft_param(0, FT_T_FRAME, .Read), ft_param(1, FT_T_JOB, .Read)], FT_T_TASK_U64,
+        [FT_T_FRAME, FT_T_TASK_U64], [vt_blk(0, [
+            ft_ld(0, 0), ft_call(1, FT_F_SINK, [ft_bv(0), ft_bp(1)]),
+        ], ft_ret(1))])
+    ft_ok(m, ft_counted(move sk_deleg))
 }
 
 priv fn ft_parent_staged_job(m: compiler.BirModule, drop_j: bool) -> compiler.BirFunction {
@@ -1560,7 +1532,7 @@ test "fork verifier: direct-unit Worker at def 0 allows non-colliding UnitConstR
 
 priv fn ft_push_spill_span(
     mut regs: Vec<u32>, mut insts: Vec<compiler.BirInst>, fr: u32, tk: u32,
-    drop_t: bool, store_t: bool,
+    drop_t: bool, store_t: bool, base: u32 = 3,
 ) -> u32 {
     let t = ft_reg(mut regs, FT_T_TICKET)
     let c = ft_reg(mut regs, FT_T_U64)
@@ -1570,17 +1542,17 @@ priv fn ft_push_spill_span(
     let tl = ft_reg(mut regs, FT_T_TICKET)
     let out = ft_reg(mut regs, FT_T_TASK_U64)
     insts.push(ft_open(t, FT_T_RES_U64, tk, .None))
-    if store_t { insts.push(ft_st(3, t)) }
-    insts.push(vt_inst(.LoadPlace { dst: c, place: ft_f0(3, FT_T_U64) }))
-    insts.push(ft_st(4, c))
-    insts.push(ft_msf(j, FT_F_W_U64, [ft_bp(4)]))
-    insts.push(ft_st(5, j))
-    insts.push(ft_call(r, FT_F_SINK, [ft_bv(fr), ft_bp(5)]))
-    insts.push(ft_st(6, r))
-    insts.push(vt_inst(.TakeSlot { dst: rl, slot: 6 }))
-    insts.push(ft_ld(tl, 3))
+    if store_t { insts.push(ft_st(base, t)) }
+    insts.push(vt_inst(.LoadPlace { dst: c, place: ft_f0(base, FT_T_U64) }))
+    insts.push(ft_st(base + 1, c))
+    insts.push(ft_msf(j, FT_F_W_U64, [ft_bp(base + 1)]))
+    insts.push(ft_st(base + 2, j))
+    insts.push(ft_call(r, FT_F_SINK, [ft_bv(fr), ft_bp(base + 2)]))
+    insts.push(ft_st(base + 3, r))
+    insts.push(vt_inst(.TakeSlot { dst: rl, slot: base + 3 }))
+    insts.push(ft_ld(tl, base))
     insts.push(ft_seal(out, FT_T_RES_U64, rl, tl))
-    if drop_t { insts.push(vt_inst(.DropSlot { slot: 3 })) }
+    if drop_t { insts.push(vt_inst(.DropSlot { slot: base })) }
     out
 }
 
@@ -1691,4 +1663,98 @@ test "fork verifier: disjoint spans may reuse spill slots, rejecting stale reads
     }
     live_d.blocks[1].insts = move mid
     ft_bad(m, ft_counted(move live_d))
+}
+
+priv fn ft_push_spill_slots(mut f: compiler.BirFunction, count: u32) {
+    for i in 0..count {
+        let b = 3 + i * 4
+        f.slots.push(ft_slot(b, FT_T_TICKET, .Local))
+        f.slots.push(ft_slot(b + 1, FT_T_U64, .Local))
+        f.slots.push(ft_slot(b + 2, FT_T_JOB, .Temp))
+        f.slots.push(ft_slot(b + 3, FT_T_TASK_U64, .Local))
+    }
+}
+
+priv fn ft_spill_fn(
+    m: compiler.BirModule, ret_ty: u32, regs: Vec<u32>,
+    move blks: Vec<compiler.BirBlock>, spans: u32,
+) -> compiler.BirFunction {
+    let ps: Vec<compiler.BirParam> = [
+        ft_param(0, FT_T_FRAME, .Read), ft_param(1, FT_T_TOK, .Read),
+        ft_param(2, FT_T_BOOL, .Read),
+    ]
+    let f = ft_mk_fn(m, FT_F_PARENT, .Ordinary, ps, ret_ty, regs, blks)
+    ft_push_spill_slots(mut f, spans)
+    f
+}
+
+test "fork verifier: slot-drop summary handles cross-block, loop, and >64 fresh slots" {
+    let m = ft_mod()
+    let regs: Vec<u32> = [FT_T_FRAME, FT_T_TOK, FT_T_BOOL]
+    let b0: Vec<compiler.BirInst> = [ft_ld(0, 0), ft_ld(1, 1), ft_ld(2, 2)]
+    let out = ft_push_spill_span(mut regs, mut b0, 0, 1, false, true)
+    // Cross-block double drop: b0 stores, b1 drops, b2 drops again (seeds emit when in_u == 0).
+    let x2 = ft_spill_fn(m, FT_T_TASK_U64, regs, [
+        vt_blk(0, b0, .Jump { target: 1 }),
+        vt_blk(1, [vt_inst(.DropSlot { slot: 3 })], .Jump { target: 2 }),
+        vt_blk(2, [vt_inst(.DropSlot { slot: 3 })], ft_ret(out)),
+    ], 1)
+    ft_bad(m, ft_counted(move x2))
+    // Self-loop drop without re-store: b0 stores, b1 drops and loops back to b1.
+    let lp = ft_spill_fn(m, FT_T_TASK_U64, regs, [
+        vt_blk(0, b0, .Jump { target: 1 }),
+        vt_blk(1, [vt_inst(.DropSlot { slot: 3 })], ft_br(2, 1, 2)),
+        vt_blk(2, [], ft_ret(out)),
+    ], 1)
+    ft_bad(m, ft_counted(move lp))
+    // Join with one unstored predecessor: b1 stores slot 3, b2 does not, b3 drops slot 3.
+    let jregs: Vec<u32> = [FT_T_FRAME, FT_T_TOK, FT_T_BOOL]
+    let jb1: Vec<compiler.BirInst> = []
+    let _ = ft_push_spill_span(mut jregs, mut jb1, 0, 1, false, true)
+    let jn = ft_spill_fn(m, FT_T_UNIT, jregs, [
+        vt_blk(0, [ft_ld(0, 0), ft_ld(1, 1), ft_ld(2, 2)], ft_br(2, 1, 2)),
+        vt_blk(1, jb1, .Jump { target: 3 }),
+        vt_blk(2, [], .Jump { target: 3 }),
+        vt_blk(3, [vt_inst(.DropSlot { slot: 3 })], ft_trap()),
+    ], 1)
+    ft_bad(m, ft_counted(move jn))
+    // 66 fresh spans in one block (same-block linear path) and across blocks (2 u64 bitset words).
+    let n: u32 = 66
+    let mregs: Vec<u32> = [FT_T_FRAME, FT_T_TOK, FT_T_BOOL]
+    let mb: Vec<compiler.BirInst> = [ft_ld(0, 0), ft_ld(1, 1), ft_ld(2, 2)]
+    let cregs: Vec<u32> = [FT_T_FRAME, FT_T_TOK, FT_T_BOOL]
+    let cb0: Vec<compiler.BirInst> = [ft_ld(0, 0), ft_ld(1, 1), ft_ld(2, 2)]
+    let cb1: Vec<compiler.BirInst> = []
+    let last_m = 0u32
+    let last_c = 0u32
+    for i in 0..n {
+        let b = 3 + i * 4
+        last_m = ft_push_spill_span(mut mregs, mut mb, 0, 1, true, true, b)
+        last_c = ft_push_spill_span(mut cregs, mut cb0, 0, 1, false, true, b)
+        cb1.push(vt_inst(.DropSlot { slot: b }))
+    }
+    let same = ft_spill_fn(m, FT_T_TASK_U64, mregs, [vt_blk(0, mb, ft_ret(last_m))], n)
+    ft_ok(m, ft_counted(move same))
+    let cross = ft_spill_fn(m, FT_T_TASK_U64, cregs, [
+        vt_blk(0, cb0, .Jump { target: 1 }),
+        vt_blk(1, cb1, ft_ret(last_c)),
+    ], n)
+    let cross_bad = cross.clone()
+    cross_bad.blocks[1].term = .Jump { target: 2 }
+    // Slot for span 65 sits in bitset word 1, bit 1.
+    cross_bad.blocks.push(vt_blk(2, [vt_inst(.DropSlot { slot: 3 + 65 * 4 })], ft_ret(last_c)))
+    ft_bad(m, ft_counted(move cross_bad))
+    let cross_c = ft_counted(move cross)
+    if cross_c.counted is .Some(own0) {
+        let own = own0.clone()
+        for i in 0..n {
+            let b = (3 + i * 4).to_u64()
+            for si in [b, b + 1, b + 2] { own.blocks[1].entry[si] = .Init }
+            own.blocks[1].insts[i.to_u64()].changes = [
+                compiler.SlotChange { slot: b.to_u32(), state: .Uninit },
+            ]
+        }
+        cross_c.counted = .Some(move own)
+    }
+    ft_ok(m, cross_c)
 }

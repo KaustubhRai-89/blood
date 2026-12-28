@@ -1761,11 +1761,6 @@ priv fn solve_access_outcome(members: Vec<blood_core.Product>, fence: blood_core
 priv fn solve_access_outcome_inner(members: Vec<blood_core.Product>, fence: blood_core.PublishFence, domain: blood_core.DomainDigest, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, width: u64, profile: bool, mut timing: RingTiming) -> AccessSolveOutcome {
     let n = members.len()
     if n == 0 || recorders.len() != n || work.len() != n { return .Fallback }
-    // Route rings containing a `JobOnce` candidate through `IterateLoans`/`VerifyLoans` so
-    // `FactsSig.job_once_param` converges before peer loans are frozen.
-    for w in work {
-        if body_has_job_param(w.check.cfg) { return .Fallback }
-    }
     let positions = Map.new<blood.ingest.Lineage, u32>()
     for i in 0..n {
         let .Member(id) = members[i].subject else { return .Fallback }

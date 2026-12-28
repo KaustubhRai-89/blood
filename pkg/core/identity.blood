@@ -90,8 +90,8 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
     })
 }
 
-/// Format 44 adds `Op.Intrinsic.closure` and `FactsSig.job_once_param` (`b2.facts-sig.v17`) and
-/// switches `fork` lowering to `BirOp.Fork` with `Sink`/`JobOnce`/`Worker`/`Cleanup` roles.
+/// Format 44 adds `Op.Intrinsic.closure` for typed fork cleanup targets and switches `fork`
+/// lowering to `BirOp.Fork` with `Sink`/`JobOnce`/`Worker`/`Cleanup` role stamping.
 /// Format 43 bumps `SLOT_FORM_VERSION` to 5 for `Open.BracedEnumInit` so default workspace
 /// stores do not reuse accepted v4 slot forms across upgrades.
 /// Format 42 adds `BirOp.Fork`, `ForkRole`, `FnHeader.fork_role`, `BodyMarks.fork_role`
