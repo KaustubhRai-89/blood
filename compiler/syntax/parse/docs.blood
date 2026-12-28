@@ -43,10 +43,8 @@ priv fn doc_target_head(src: str, at: u32) -> str {
     src[lo..end].clone()
 }
 
-priv const MISPLACED_DOC_WHERE: str =
-    "`///` only documents a namespace, item, member, field, or variant"
 priv const MISPLACED_DOC_MSG: str =
-    "misplaced doc: $MISPLACED_DOC_WHERE; use `//` for a regular comment"
+    "misplaced doc: `///` only documents a namespace, item, member, field, or variant; use `//`"
 
 /// Docs and declarations are both in source order. Consume every line attached to this
 /// target; an earlier unconsumed target cannot match any subsequent declaration.
