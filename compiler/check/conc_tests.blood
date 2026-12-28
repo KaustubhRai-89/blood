@@ -1298,6 +1298,27 @@ test "nested capturing lifted closures allow inline blocks and preserve crossing
     let nf_mo = "let o = fork { scope { $nf_m } }; $jo(move o) + x"
     let nf_mut = "$f { let n: u64 = 0; scope { $nf_mo } }"
     assert ct_crossing_status(nf_mut) == "capture_not_portable"
+    // Outer-worker-local captures, borrows, and inner Task escape stay rejected.
+    let nf_im = "let n: u64 = 0; scope { let i = fork { n += 1; n }; $jo(move i) }"
+    assert ct_crossing_status("$f { scope { let o = fork { $nf_im }; $jo(move o) + x } }")
+        == "capture_not_portable"
+    let nf_ip = "let p = make_pinned_box(); scope { let i = fork { p.raw }; $jo(move i) }"
+    assert ct_crossing_status("$f { scope { let o = fork { $nf_ip }; $jo(move o) + x } }")
+        == "capture_not_portable"
+    let nf_ie = "let t = scope { fork { x } }; $jo(move t)"
+    assert ct_crossing_status("$f { scope { let o = fork { $nf_ie }; $jo(move o) } }")
+        == "access_rej:live_view"
+    let nf_ib1 = "let s: str = \"a\"; scope { let i = fork { use_str(s) };"
+    let nf_ib2 = "s = \"b\"; $jo(move i) }"
+    assert ct_crossing_status("$f { scope { let o = fork { $nf_ib1 $nf_ib2 }; $jo(move o) + x } }")
+        == "access_rej:live_view"
+    let nf_pe = "let i = fork { if x == 0 { fail make_pinned_box() }; x };"
+    let nf_pe2 = "match std.tasks.Task.join(move i) { .Ok(v) => v, .Err(_) => 0u64 }"
+    let nf_pes = "$f { scope { let o = fork { scope { $nf_pe $nf_pe2 } }; $jo(move o) } }"
+    assert ct_crossing_status(nf_pes) == "capture_not_portable"
+    let nf_ar = "all { scope { $nf_i }, scope { $nf_i } }"
+    assert ct_crossing_status("$f { let (p, q) = $nf_ar; p + q }") == "ok"
+    assert ct_crossing_status("$f { race { scope { $nf_i }, 2u64 } }") == "ok"
     assert ct_crossing_status("$f { race { race { x, 1u64 }, 2u64 } }") == "ok"
     assert ct_crossing_status("$f { let n: u64 = 0; parallel(|y: u64| -> u64 { parallel(|z: u64| -> u64 { n = y + z; n }) }) }") == "capture_not_portable"
 }
