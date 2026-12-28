@@ -207,11 +207,26 @@ priv fn snap_check_layout_dirs(out_dir: str, rels: [str], mode: SnapDirMode) nee
     }
 }
 
+/// Rejects incomplete Windows prefixes and non-verbatim `..` segments so Win32's lexical `..`
+/// folding (before symlink expansion) cannot diverge from `std.sys.Fs.resolve` during containment.
+priv fn snap_reject_win_parent(label: str, path: str) fails { SnapError } {
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    if !std.path.win_prefix_is_complete(path, wp) {
+        fail snap_error("${label} '${bdev_escape_path(path)}' has an incomplete Windows path prefix")
+    }
+    if std.path.win_has_parent_segment(path, wp) {
+        fail snap_error("${label} '${bdev_escape_path(path)}' must not contain '..' segments on Windows")
+    }
+}
+
 /// Refuses staging output inside `root/pkg` by comparing filesystem identity (`Stat.file_id`) of
 /// `out_dir` and its existing resolved ancestors against `root/pkg` (catching case-insensitive
 /// aliases as well as symlinked ancestors), with a normalized-path check when `file_id` is absent.
-priv fn snap_reject_out_inside_pkg(root: str, out_dir: str) needs { std.sys.Fs } fails { SnapError } {
-    let flavor: std.path.PathFlavor = std.path.host_flavor()
+priv fn snap_reject_out_inside_pkg_in(flavor: std.path.PathFlavor, root: str, out_dir: str) needs { std.sys.Fs } fails { SnapError } {
+    if flavor is std.path.PathFlavor.Windows {
+        snap_reject_win_parent("--root", root)?
+        snap_reject_win_parent("--out", out_dir)?
+    }
     let pkg_path: str = "${root}/pkg"
     let pkg_st: std.sys.Stat = std.sys.Fs.stat(pkg_path) catch {
         std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(pkg_path)}: ${kind}"),
@@ -356,9 +371,9 @@ priv fn snap_render_json<T: std.Json>(val: T) -> str {
     text
 }
 
-/// Strictly decodes a canonical `v1/snapshots/<id>.json` manifest, validates its fields, and
-/// requires `raw` to equal the canonical pretty-printed encoding (rejecting duplicate keys,
-/// unsorted package keys, and non-canonical whitespace consistently across build/verify/promote).
+/// Strictly decodes a canonical local `v1/snapshots/<id>.json` manifest (trusted first-party
+/// staging input; uses `std.Map`), validates its fields, and requires `raw` to equal the canonical
+/// pretty-printed encoding (rejecting duplicate keys, unsorted keys, and formatting drift).
 priv fn snap_parse_manifest(raw: [u8], expected_id: str) -> SnapManifest fails { SnapError } {
     let m: SnapManifest = std.json.decode_bytes<SnapManifest>(raw) catch {
         std.json.Bad => fail snap_error("manifest is not valid schema-1 JSON"),
@@ -523,7 +538,7 @@ priv fn snap_build(
         },
     }
     let (pkgs, all_dirs): (Vec<SnapPkgDir>, std.BTreeSet<str>) = snap_discover_packages(root)?
-    snap_reject_out_inside_pkg(root, out_dir)?
+    snap_reject_out_inside_pkg_in(std.path.host_flavor(), root, out_dir)?
     let dir_mode: SnapDirMode = if dry_run { SnapDirMode.CheckIfPresent } else { SnapDirMode.Create }
     snap_check_layout_dirs(out_dir, ["v1", "v1/pkgs", "v1/pkgs/sha256", "v1/snapshots"], dir_mode)?
 

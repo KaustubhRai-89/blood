@@ -174,8 +174,21 @@ test "pkg-snapshot fails closed on bad manifests, corrupt blobs, symlinks, out-i
 
     provide { std.sys.MemFs, SkillStdio } {
         snap_test_seed_repo("/r")?
-        // --out inside pkg/ is refused.
+        // --out inside pkg/ is refused (direct, via symlinked ancestor, and via link + '..').
         assert (try snap_build("/r", "/r/pkg/staged", "2026.12.27.1", .None, SNAP_TEST_HASH, false)) is .Err(_)
+        std.sys.Fs.symlink("/r/pkg/alpha", "/jump_pkg")?
+        assert (try snap_build("/r", "/jump_pkg/staged", "2026.12.27.1", .None, SNAP_TEST_HASH, false)) is .Err(_)
+        assert (try snap_build("/r", "/jump_pkg/../staged", "2026.12.27.1", .None, SNAP_TEST_HASH, false)) is .Err(_)
+
+        // Windows flavor rejects non-verbatim '..' (where Win32 folds jump\.. before resolving the link).
+        std.sys.Fs.make_dir_all("/other/child")?
+        std.sys.Fs.symlink("/other/child", "/r/jump")?
+        assert (try snap_reject_out_inside_pkg_in(std.path.PathFlavor.Windows, "/r", "/r/jump/../pkg/alpha/stage")) is .Err(_)
+        assert (try snap_reject_out_inside_pkg_in(std.path.PathFlavor.Windows, r#"C:\r"#, r#"C:\r\jump\..\pkg\alpha\stage"#)) is .Err(_)
+        assert (try snap_reject_out_inside_pkg_in(std.path.PathFlavor.Windows, r#"C:\r\jump\.."#, r#"C:\out"#)) is .Err(_)
+        assert (try snap_reject_win_parent("--out", r#"\\srv"#)) is .Err(_)
+        assert (try snap_reject_win_parent("--out", r#"\\?\C:\out"#)) is .Ok(_)
+        assert (try snap_reject_out_inside_pkg_in(std.path.PathFlavor.Windows, "/r", "/other/stage")) is .Ok(_)
 
         // Symlinked source file inside a package is refused.
         std.sys.Fs.symlink("/r/pkg/zeta/lib.blood", "/r/pkg/alpha/link.blood")?
