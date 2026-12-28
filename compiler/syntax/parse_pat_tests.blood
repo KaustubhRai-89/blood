@@ -694,3 +694,30 @@ fn f(b: u64, x: u64, t: u64, v: str, y: u64) {
     assert saw_zero
     assert saw_one
 }
+
+test "braced is patterns parse before equality, contract clauses, and prop provide" {
+    let accepted = [
+        "fn f(d: Door) { if d is .Open { since: 42 } == true { () } }",
+        "fn f(d: Door) { if d is .Open { since: 42 } != false { () } }",
+        "fn f(d: Door) { while d is .Open { since: 42 } == true { break } }",
+        "fn f(d: Door) -> u64 { match d is .Open { since: 42 } != false { true => 1, _ => 0 } }",
+        "fn f(d: Door) requires d is .Open { since: 42 } ensures true { () }",
+        "fn f(d: Door) requires d is .Open { since: 42 }\nrequires d is .Open { .. } { () }",
+        "prop \"p\"(d: Door) where d is .Open { since: 42 } provide { L } { true }",
+    ]
+    for src in accepted {
+        let t = parse(src)?
+        assert t.pats.any({ p => p.kind is .Variant { braced: true, .. } })
+    }
+    // Shorthand, empty, and match-arm braces stay block/arm bodies rather than pattern fields.
+    let bodies = [
+        "fn f(d: Door, x: ()) -> bool { if d is .Open { x } == () }",
+        "fn f(d: Door) -> bool { if d is .Open {} != () }",
+        "fn f(d: Door, x: ()) {\n    if d is .Open { x }\n    provide { L } { () }\n}",
+        "fn f(d: Door) -> bool { match d is .Open { true => 1, false => 0 } == 1 }",
+    ]
+    for src in bodies {
+        let t = parse(src)?
+        assert !t.pats.any({ p => p.kind is .Variant { braced: true, .. } })
+    }
+}
