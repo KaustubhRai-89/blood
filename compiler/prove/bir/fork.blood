@@ -374,7 +374,7 @@ priv fn fk_check_header(cx: ForkCx, mut om: OwnMemo) fails { BirFault } {
 /// non-`Take` load, and every loaded register enters `s0_reg` so only fork ops may read it.
 priv struct ForkUses {
     reg_reads: Vec<u32>, perm_r: Vec<u32>, conf_r: Vec<u64>,
-    slot_uses: Vec<u32>, slot_drops: Vec<u32>, priv slot_stores: Vec<u32>,
+    slot_uses: Vec<u32>, slot_drops: Vec<u32>,
     perm_s: Vec<u32>, conf_s: Vec<u8>,
     bad_own: Vec<bool>, s0_reg: Vec<bool>,
 }
@@ -396,21 +396,23 @@ priv fn fk_collect_uses(f: compiler.BirFunction, cfg: BirCfg, track_s0: bool) ->
     let su = Vec.filled(ns, 0u32)
     let u = ForkUses {
         reg_reads: Vec.filled(nr, 0), perm_r: Vec.filled(nr, 0), conf_r: Vec.filled(nr, 0),
-        slot_uses: [], slot_drops: Vec.filled(ns, 0), slot_stores: Vec.filled(ns, 0),
+        slot_uses: [], slot_drops: Vec.filled(ns, 0),
         perm_s: Vec.filled(ns, 0), conf_s: Vec.filled(ns, 0),
         bad_own: Vec.filled(ns, false), s0_reg: Vec.filled(if track_s0 { nr } else { 0 }, false),
     }
     if track_s0 && ns > 0 { u.conf_s[0] = 1 }
     let n_reads = cfg.read_off.get(cfg.read_off.len() - 1).to_u64()
     for ri in 0..n_reads { fk_bump(mut u.reg_reads, cfg.read_regs.get(ri)) }
-    for blk in f.blocks {
+    for bi in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        let reach = cfg.reachable.get(bi)
         for inst in blk.insts {
             compiler.for_each_op_place(inst.op, { p, _ => fk_bump(mut su, p.root) })
             let _ = compiler.any_op_bare_slot(inst.op, { s =>
                 fk_bump(mut su, s)
                 false
             })
-            if inst.op is .DropSlot { slot } { fk_bump(mut u.slot_drops, slot) }
+            if reach && inst.op is .DropSlot { slot } { fk_bump(mut u.slot_drops, slot) }
             fk_mark_bad_own(inst.ownership, mut u.bad_own)
             if track_s0 && fk_plain_load(inst, 0) is .Some(dst) {
                 u.s0_reg[dst.to_u64()] = true
@@ -451,7 +453,6 @@ priv fn fk_val_store(mut v: ForkVal, mut u: ForkUses, src: u32, s: u32, g: u64) 
         fk_use_r(mut u, src, g)
         u.conf_s[s.to_u64()] = 2
         u.perm_s[s.to_u64()] += 1
-        u.slot_stores[s.to_u64()] += 1
         v.slot = s
     }
 }
@@ -718,8 +719,9 @@ priv fn fk_check_confined(f: compiler.BirFunction, cfg: BirCfg, u: ForkUses) -> 
         let ok = !u.bad_own[s] && if k == 1 {
             u.slot_drops[s] == 0 && u.slot_uses[s] == u.perm_s[s]
         } else {
-            u.slot_drops[s] <= u.slot_stores[s]
-                && u.slot_uses[s] == u.perm_s[s] + u.slot_drops[s]
+            u.slot_uses[s] == u.perm_s[s] + u.slot_drops[s]
+                && (u.slot_drops[s] == 0
+                    || fk_walk_phases(f, cfg, .SlotDrop { slot: s.to_u32() }, []) is .None)
         }
         if !ok { return false }
     }
@@ -727,10 +729,11 @@ priv fn fk_check_confined(f: compiler.BirFunction, cfg: BirCfg, u: ForkUses) -> 
 }
 
 @derive(Copy)
-priv enum WalkKind { Worker, JobOnce }
+priv enum WalkKind { Worker, JobOnce, SlotDrop { slot: u32 } }
 /// Bounded `(block, phase)` worklist over `cfg.succ_off`/`cfg.succ_to`. Visits at most
 /// `stride * nb` pairs with no recursion or lattice, handling irreducible CFGs and backedges.
-/// `Worker` phases: 0 = init, 1 = token read, 2 = published. `JobOnce`: 0 = unused, 1 = used.
+/// `Worker`: 0 = init, 1 = token read, 2 = published. `JobOnce`: 0 = unused, 1 = used.
+/// `SlotDrop`: 0 = unstored or already dropped, 1 = stored and not yet dropped.
 priv fn fk_walk_phases(
     f: compiler.BirFunction, cfg: BirCfg, kind: WalkKind, blk_uses: Vec<u8>,
 ) -> Option<(u64, u64, Option<u32>)> {
@@ -744,25 +747,41 @@ priv fn fk_walk_phases(
         let ph = ph0
         let bi = b.to_u64()
         let blk = f.blocks[bi]
-        if kind is .Worker {
-            for ii in 0..blk.insts.len() {
-                let (ok, next) = match blk.insts[ii].op {
-                    .Fork { step: .ReadToken { .. } } => (ph == 0, 1u8)
-                    .Fork { step: .Publish { .. } } => (ph != 2, 2u8)
-                    .Fork { step: .DropBox { .. } } => (false, ph)
-                    _ => (true, ph)
+        match kind {
+            .Worker => {
+                for ii in 0..blk.insts.len() {
+                    let (ok, next) = match blk.insts[ii].op {
+                        .Fork { step: .ReadToken { .. } } => (ph == 0, 1u8)
+                        .Fork { step: .Publish { .. } } => (ph != 2, 2u8)
+                        .Fork { step: .DropBox { .. } } => (false, ph)
+                        _ => (true, ph)
+                    }
+                    if !ok { return .Some((bi, ii, blk.insts[ii].origin)) }
+                    ph = next
                 }
-                if !ok { return .Some((bi, ii, blk.insts[ii].origin)) }
-                ph = next
+                match blk.term {
+                    .Return { origin, .. } | .Interrupt { origin } if ph != 2 =>
+                        return .Some((bi, blk.insts.len(), origin))
+                    _ => ()
+                }
             }
-            match blk.term {
-                .Return { origin, .. } | .Interrupt { origin } if ph != 2 =>
-                    return .Some((bi, blk.insts.len(), origin))
-                _ => ()
+            .JobOnce => {
+                ph = ph + blk_uses[bi]
+                if ph > 1 { return .Some((bi, 0, .None)) }
             }
-        } else {
-            ph = ph + blk_uses[bi]
-            if ph > 1 { return .Some((bi, 0, .None)) }
+            .SlotDrop { slot } => {
+                for ii in 0..blk.insts.len() {
+                    match blk.insts[ii].op {
+                        .StorePlace { place, .. }
+                            if place.root == slot && place.projections.len() == 0 => { ph = 1u8 }
+                        .DropSlot { slot: ds } if ds == slot => {
+                            if ph == 0 { return .Some((bi, ii, blk.insts[ii].origin)) }
+                            ph = 0u8
+                        }
+                        _ => ()
+                    }
+                }
+            }
         }
         for si in cfg.succ_off.get(bi).to_u64()..cfg.succ_off.get(bi + 1).to_u64() {
             let s = cfg.succ_to.get(si)
@@ -801,7 +820,7 @@ priv fn fk_check_cleanup(m: compiler.BirModule, f: compiler.BirFunction, pty: u3
 
 priv fn fk_job_call_ok(
     cx: ForkCx, abi: compiler.AbiMemo, callee: u32,
-    args: Vec<compiler.BirCallArg>, jr: Vec<u64>, ps: u32,
+    args: Vec<compiler.BirCallArg>, jr: Vec<u64>, ps: u32, known_job_once: [(u32, u32)],
 ) -> bool {
     if callee == cx.f.def { return false }
     let hits = 0u32
@@ -821,7 +840,10 @@ priv fn fk_job_call_ok(
             _ => ()
         }
     }
-    let .Some(ri) = compiler.fn_row(abi.functions, callee) else { return hits == 1 && !cx.req }
+    let .Some(ri) = compiler.fn_row(abi.functions, callee) else {
+        return hits == 1 && (!cx.req
+            || known_job_once.any(|pair| pair.0 == callee && pair.1.to_u64() == hit_i))
+    }
     let cf = cx.m.functions[ri].function
     hits == 1 && fk_role_sig_ok(cx.m, abi, cf, cx.req) && match cf.fork_role {
         .Sink => hit_i == 1, .JobOnce { param } => hit_i == param.to_u64(), _ => false
@@ -833,7 +855,7 @@ priv fn fk_job_call_ok(
 /// passing exactly one `ByValue Read` or unprojected `ByPlace Read` argument.
 priv fn fork_job_once_ok(
     m: compiler.BirModule, abi: compiler.AbiMemo, f: compiler.BirFunction, cfg: BirCfg,
-    param_idx: u32, is_job_once: bool, req: bool,
+    param_idx: u32, is_job_once: bool, req: bool, known_job_once: [(u32, u32)] = [],
 ) -> bool {
     let nb = f.blocks.len()
     if nb == 0 || param_idx.to_u64() >= f.params.len() { return false }
@@ -874,7 +896,8 @@ priv fn fork_job_once_ok(
                 .CallFn { callee, args, .. } =>
                     !ts && args.len() == 0 && fk_is_conf(conf_r, callee)
                 .RtJobParts { src, .. } => !ts && rt_ok && fk_is_conf(conf_r, src)
-                .Call { callee, args, .. } => fk_job_call_ok(cx, abi, callee, args, conf_r, ps)
+                .Call { callee, args, .. } =>
+                    fk_job_call_ok(cx, abi, callee, args, conf_r, ps, known_job_once)
                 _ => false
             }
             if !uok || blk_uses[bi] != 0 { return false }
@@ -939,6 +962,38 @@ pub fn is_valid_fork_candidate(m: compiler.BirModule, f: compiler.BirFunction) -
     if !(f.fork_role is .Sink | .JobOnce) { return false }
     let om = OwnMemo { has_entry: false, defer_fork_layouts: true, ..own_memo(m) }
     (try build_bir_cfg_structural(m, f, mut om, false, false)) is .Ok(_)
+}
+
+/// Whether `qualified` names one of the vouched `std.tasks` runtime helpers permitted to split a
+/// `JobOnce` parameter via `BirOp.RtJobParts`, sharing `OWN_CD_RT_SINK_SYMS`.
+pub fn is_std_tasks_rt_sink_name(qualified: str) -> bool {
+    let sym = compiler.symbol_hash(compiler.public_symbol(qualified))
+    OWN_CD_RT_SINK_SYMS.any(|want| sym == want)
+}
+
+/// Derives the first `Read` `|| -> ()` (non-forwarding) parameter of an `.Ordinary` pre-pack unit
+/// that `fork_job_once_ok` proves is invoked or forwarded at most once per path without
+/// `RtJobParts`. Every forwarded `Call` whose header is absent from `m` must match an
+/// already-proved `(callee_ref, param)` entry in `known_job_once`; stops with `.None` at the first
+/// parameter that only awaits an absent callee header so the result stays monotone across SCC loan
+/// rounds. `CallHeaders.Required` still verifies every callee header with an empty slice.
+pub fn infer_job_once_param(
+    m: compiler.BirModule, f: compiler.BirFunction, known_job_once: [(u32, u32)] = [],
+) -> Option<u32> {
+    if !(f.fork_role is .Ordinary) || f.blocks.len() == 0 { return .None }
+    if !f.params.any(|p| p.convention is .Read && fk_job_ty(m, p.ty)) { return .None }
+    let om = OwnMemo { has_entry: false, defer_fork_layouts: true, ..own_memo(m) }
+    let .Ok(cfg) = (try build_bir_cfg_structural(m, f, mut om, false, false)) else { return .None }
+    for i in 0..f.params.len() {
+        let pi = i.to_u32()
+        if fork_job_once_ok(m, om.abi, f, cfg, pi, false, true, known_job_once) {
+            return .Some(pi)
+        }
+        // Stop at the first parameter that could pass once absent callee headers resolve, keeping
+        // the result monotone on `.None < .Some(p)` across SCC loan rounds.
+        if fork_job_once_ok(m, om.abi, f, cfg, pi, false, false) { return .None }
+    }
+    .None
 }
 
 priv fn verify_bir_fork_structural(

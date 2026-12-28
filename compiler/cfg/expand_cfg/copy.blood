@@ -639,6 +639,24 @@ priv fn x_copy_callee_intrinsic_closure(
     }
     let mapped_params: Vec<blood.LocalId> = [x_local(ctx.m, p, ctx.site)? for p in src_cl.params]
     let mapped_ret = x_ty(ctx.m, src_cl.ret)?
+    let mapped_role = match src_cl.body.header.fork_role.payload_ty() {
+        .Some(p) => src_cl.body.header.fork_role.with_payload(x_ty(ctx.m, p)?)
+        .None => src_cl.body.header.fork_role
+    }
+    // Reuse an already-copied cleanup closure sharing the same mapped parameter local (e.g. a
+    // spliced callee whose two-exit `defer` shares one cleanup closure) so lifting an enclosing
+    // closure never admits the same parameter `LocalId` twice.
+    if mapped_params.len() != 0 {
+        for i in 0..x.closures.rows.len() {
+            let cur = x.closures.rows[i]
+            if cur.captures.len() == 0 && cur.inline is .None && cur.adapter is .None
+                && cur.ret == mapped_ret && cur.params == mapped_params
+                && cur.body.header.fork_role == mapped_role
+            {
+                return blood.Ordinal.of(i)
+            }
+        }
+    }
     let aliases: Vec<Option<XAlias>> = Vec.filled(ctx.m.locals.len(), .None)
     let (new_body, child_extra) = x_copy_body(
         mut x, src_cl.body, ctx.m, move aliases, false, ctx.suppress_all,
@@ -809,7 +827,7 @@ priv fn x_op(mut x: XOut, mut d: XG, ctx: XCopyCtx, mut uses: Vec<Option<UseId>>
             } else {
                 let ci = blood.Ordinal.index(closure)
                 if ci >= x.closures.rows.len() { fail x_bad() }
-                blood.push_id(mut x.closures, x.closures.rows[ci].clone())
+                closure
             }
             Op.Intrinsic {
                 dst, row, args: args.clone(), type_args: type_args.clone(), closure: .Some(id),

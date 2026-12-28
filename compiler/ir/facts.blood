@@ -195,6 +195,9 @@ pub struct FactsSig {
     /// Per-op `may_interrupt` for `SigNode.Impl` (in trait-op order) and `SigNode.Service`
     /// (in `defaults` order); empty when `!may_interrupt` or not an impl or service.
     op_may_interrupt: Vec<bool> = []
+    /// Proved `ForkRole.JobOnce` parameter index of a concrete, non-template `fn` unit, stamped
+    /// during `Access` from `plan_unit`'s BIR fork verifier; `.None` otherwise.
+    pub job_once_param: Option<u32> = .None
 }
 
 /// One layer provider charged at a non-platform `provide` site for `Access`-time Law S1 verification.

@@ -250,17 +250,31 @@ priv fn fqc_unit_role(
     blood.link.decode_unit_parts(ib.id, ib.unit, ib.refs, ib.unit.body)?.fork_role
 }
 
-test "check stamps JobOnce on vouched std.tasks helpers and downgrades multi-use bodies" {
+test "JobOnce derives from at-most-once bodies and restricts rt_job_parts to vouched std sinks" {
     let ok_src = """
 namespace std.tasks
+priv fn job_parts(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_parts")
 pub fn fiber_spawn(job: || -> ()) -> u64 { job(); 1u64 }
-pub fn det_fork_id(x: u64, job: || -> ()) -> u64 { job(); x }
-pub fn pool_fork_id(x: u64, job: || -> ()) -> u64 { job(); x }
-pub fn blocking_fork_id(x: u64, job: || -> ()) -> u64 { job(); x }
+pub fn det_fork_id(x: u64, job: || -> ()) -> u64 { let _ = fiber_spawn(job); x }
+pub fn pool_fork_id(x: u64, job: || -> ()) -> u64 { let _ = job_parts(job); x }
+pub fn blocking_fork_id(x: u64, job: || -> ()) -> u64 { let _ = job_parts(job); x }
+pub fn other_parts(x: u64, job: || -> ()) -> u64 { let _ = job_parts(job); x }
+pub fn wrap_other_parts(x: u64, job: || -> ()) -> u64 { other_parts(x, job) }
+"""
+    let usr_src = """
+namespace std.tasks
+pub fn run_once(job: || -> ()) -> u64 { job(); 1u64 }
+pub fn wrap_once(x: u64, job: || -> ()) -> u64 { let _ = run_once(job); x }
+pub fn run_twice(job: || -> ()) -> u64 { job(); job(); 1u64 }
+pub fn wrap_twice(job: || -> ()) -> u64 { run_twice(job) }
+pub fn scc_a(n: u64, job: || -> ()) { if n == 0 { scc_b(0, job) } else { scc_b(n - 1, job) } }
+pub fn scc_b(n: u64, job: || -> ()) { job(); if n > 0 { scc_a(n - 1, || -> () { () }) } }
+pub fn osc_f(n: u64, j0: || -> (), j1: || -> ()) { if n > 0 { osc_g(n - 1, j0) }; j1() }
+pub fn osc_g(n: u64, j: || -> ()) { if n > 0 { osc_f(n - 1, || -> () { () }, j) } }
 """
     let bad_src = """
 namespace std.tasks
-pub fn det_fork_id(x: u64, job: || -> ()) -> u64 { job(); job(); x }
+pub fn pool_fork_id(x: u64, job: || -> ()) -> u64 { job(); job(); x }
 """
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -273,11 +287,48 @@ pub fn det_fork_id(x: u64, job: || -> ()) -> u64 { job(); job(); x }
                 == .JobOnce { param: 1 }
             assert fqc_unit_role("/j3", "/jc3", .Std, p, ok_src, "std:std.tasks.blocking_fork_id")?
                 == .JobOnce { param: 1 }
-            assert fqc_unit_role("/j4", "/jc4", .User, p, ok_src, "std:std.tasks.det_fork_id")?
+            assert fqc_unit_role("/j4", "/jc4", .Std, p, ok_src, "std:std.tasks.other_parts")?
                 is .Ordinary
-            assert fqc_unit_role("/j5", "/jc5", .Std, p, bad_src, "std:std.tasks.det_fork_id")?
+            assert fqc_unit_role("/j5", "/jc5", .Std, p, ok_src, "std:std.tasks.wrap_other_parts")?
+                is .Ordinary
+            assert fqc_unit_role("/j6", "/jc6", .User, p, usr_src, "std:std.tasks.run_once")?
+                == .JobOnce { param: 0 }
+            assert fqc_unit_role("/j7", "/jc7", .User, p, usr_src, "std:std.tasks.wrap_once")?
+                == .JobOnce { param: 1 }
+            assert fqc_unit_role("/j8", "/jc8", .User, p, usr_src, "std:std.tasks.run_twice")?
+                is .Ordinary
+            assert fqc_unit_role("/j9", "/jc9", .User, p, usr_src, "std:std.tasks.wrap_twice")?
+                is .Ordinary
+            assert fqc_unit_role("/jb", "/jcb", .User, p, usr_src, "std:std.tasks.scc_a")?
+                == .JobOnce { param: 1 }
+            assert fqc_unit_role("/jc", "/jcc", .User, p, usr_src, "std:std.tasks.osc_f")?
+                is .Ordinary
+            assert fqc_unit_role("/jd", "/jcd", .User, p, usr_src, "std:std.tasks.osc_g")?
+                is .Ordinary
+            assert fqc_unit_role("/ja", "/jca", .Std, p, bad_src, "std:std.tasks.pool_fork_id")?
                 is .Ordinary
         }
+    }
+}
+
+priv fn fqc_link_status(
+    mut cs: QuerySession, root: blood_core.Product, id: blood_core.DefId,
+) -> Option<compiler.VerifyRule>
+    needs { std.sys.Fs }
+    fails { QueryFault, blood.Unsupported, std.Malformed, compiler.BodyGap, blood.link.RtMissing }
+{
+    let prog = cs.closed(root)?
+    let units: Vec<blood.link.LinkUnit> = [fu.unit.clone() for fu in prog.units]
+    try {
+        let _ = blood.link.link_bir_named(
+            units, prog.sigs, [], [], [], prog.target,
+            .Program, .Some(close_identity(id)), .AllowWithProof, .Refuse, .OmitImplicit,
+            prog.nominal_keys,
+        )?
+        .None
+    } catch {
+        compiler.InvalidBir { rule } => .Some(rule)
+        _ => ?
     }
 }
 
@@ -298,20 +349,59 @@ priv fn mk() -> Task<(), NoError> {
 pub service Tasks {
     fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError>
 }
+@inline(never)
+priv fn run_once(job: || -> ()) { job() }
+@inline(never)
+priv fn wrap_once(job: || -> ()) { run_once(job) }
+@inline(never)
+priv fn run_twice(job: || -> ()) { job(); job() }
+@inline(never)
+priv fn wrap_twice(job: || -> ()) { run_twice(job) }
 pub layer Good: Tasks {
     fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { job(); mk() }
 }
+pub layer GoodFwd: Tasks {
+    fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { run_once(job); mk() }
+}
+pub layer GoodFwd2: Tasks {
+    fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { wrap_once(job); mk() }
+}
 pub layer Bad: Tasks {
     fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { job(); job(); mk() }
+}
+pub layer BadFwd: Tasks {
+    fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { run_twice(job); mk() }
+}
+pub layer BadFwd2: Tasks {
+    fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { wrap_twice(job); mk() }
 }
 priv fn done(move t: Task<(), NoError>) { let Task { inner: _ } = move t }
 pub fn run_good() {
     let sf = ScopeFrame { x: 0 }
     provide { Tasks = Good } { done(Tasks.fork(sf, || -> () { () })) }
 }
+pub fn run_good_fwd() {
+    let sf = ScopeFrame { x: 0 }
+    provide { Tasks = GoodFwd } { done(Tasks.fork(sf, || -> () { () })) }
+}
+pub fn run_good_fwd2() {
+    let sf = ScopeFrame { x: 0 }
+    provide { Tasks = GoodFwd2 } { done(Tasks.fork(sf, || -> () { () })) }
+}
 pub fn run_bad() {
     let sf = ScopeFrame { x: 0 }
     provide { Tasks = Bad } { done(Tasks.fork(sf, || -> () { () })) }
+}
+pub fn run_bad_fwd() {
+    let sf = ScopeFrame { x: 0 }
+    provide { Tasks = BadFwd } { done(Tasks.fork(sf, || -> () { () })) }
+}
+pub fn run_bad_fwd2() {
+    let sf = ScopeFrame { x: 0 }
+    provide { Tasks = BadFwd2 } { done(Tasks.fork(sf, || -> () { () })) }
+}
+pub fn run_plain_wrap_twice() {
+    wrap_twice(|| -> () { () })
 }
 """
     provide { std.sim.SimDisk } {
@@ -321,10 +411,22 @@ pub fn run_bad() {
             let pkgs: Vec<(str, blood.PkgMeta)> = [("std", cct_pkg("std", true, .Std, ""))]
             let (owner, ids) = cct_prepare("/ss", pkgs, [("std/tasks.blood", "std", src)])?
             let g_id = ids.get_cloned("std:std.tasks.run_good") ?? fail std.NotFound {}
+            let gf_id = ids.get_cloned("std:std.tasks.run_good_fwd") ?? fail std.NotFound {}
+            let gf2_id = ids.get_cloned("std:std.tasks.run_good_fwd2") ?? fail std.NotFound {}
             let b_id = ids.get_cloned("std:std.tasks.run_bad") ?? fail std.NotFound {}
+            let bf_id = ids.get_cloned("std:std.tasks.run_bad_fwd") ?? fail std.NotFound {}
+            let bf2_id = ids.get_cloned("std:std.tasks.run_bad_fwd2") ?? fail std.NotFound {}
+            let pw_id = ids.get_cloned("std:std.tasks.run_plain_wrap_twice") ?? fail std.NotFound {}
             let rg = member_product(g_id, .Link)
+            let rgf = member_product(gf_id, .Link)
+            let rgf2 = member_product(gf2_id, .Link)
             let rb = member_product(b_id, .Link)
-            let req = cct_req(.Roots([rg, rb]), pkgs, "/sc", .Incremental, 1)
+            let rbf = member_product(bf_id, .Link)
+            let rbf2 = member_product(bf2_id, .Link)
+            let rpw = member_product(pw_id, .Link)
+            let req = cct_req(
+                .Roots([rg, rgf, rgf2, rb, rbf, rbf2, rpw]), pkgs, "/sc", .Incremental, 1,
+            )
             req.index = .Selection
             let cs = QuerySession.check(move owner, req)?
             defer cs.close()
@@ -349,6 +451,15 @@ pub fn run_bad() {
             }
             assert g_seen >= 2 && b_seen == g_seen
             assert g_sinks == 1 && b_sinks == 0
+            // Linked verification (CallHeaders.Required): 1-hop and 2-hop single-use forwarding
+            // pass; 1-hop and 2-hop duplicate-use forwarding fail ForkProtocol; unrelated
+            // wrap_twice outside Tasks.fork stays Ordinary and links cleanly.
+            assert fqc_link_status(mut cs, rg, g_id)? is .None
+            assert fqc_link_status(mut cs, rgf, gf_id)? is .None
+            assert fqc_link_status(mut cs, rgf2, gf2_id)? is .None
+            assert fqc_link_status(mut cs, rbf, bf_id)? == .Some(.ForkProtocol)
+            assert fqc_link_status(mut cs, rbf2, bf2_id)? == .Some(.ForkProtocol)
+            assert fqc_link_status(mut cs, rpw, pw_id)? is .None
         }
     }
 }

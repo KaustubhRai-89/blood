@@ -1444,6 +1444,47 @@ test "fork verifier: is_valid_fork_candidate accepts valid Sink/JobOnce and reje
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_W_U64))
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_C_U64))
     assert !is_valid_fork_candidate(m, ft_get_fn(m, FT_F_OPEN))
+    // infer_job_once_param derives at-most-once helpers without trusting RtJobParts or unknown
+    // callees; is_std_tasks_rt_sink_name shares OWN_CD_RT_SINK_SYMS.
+    assert is_std_tasks_rt_sink_name("std.tasks.pool_fork_id")
+    assert is_std_tasks_rt_sink_name("std.tasks.blocking_fork_id")
+    assert !is_std_tasks_rt_sink_name("std.tasks.det_fork_id")
+    assert !is_std_tasks_rt_sink_name("std.tasks.other_parts")
+    let ord_ok = compiler.BirFunction { fork_role: .Ordinary, ..jo_ok.clone() }
+    let ord_dup = compiler.BirFunction { fork_role: .Ordinary, ..jo_dup.clone() }
+    let ord_parts = ft_mk_fn(m, FT_F_ORD_JOB, .Ordinary, [ft_param(0, FT_T_JOB, .Read)],
+        FT_T_UNIT, [FT_T_JOB, FT_T_PARTS, FT_T_UNIT], [vt_blk(0, [
+            ft_ld(0, 0), vt_inst(.RtJobParts { dst: 1, src: 0 }),
+            vt_inst(.Const { dst: 2, value: .Unit }),
+        ], ft_ret(2))])
+    let ord_fwd = ft_mk_fn(m, FT_F_ORD_JOB, .Ordinary, [ft_param(0, FT_T_JOB, .Read)],
+        FT_T_UNIT, [FT_T_UNIT], [vt_blk(0, [
+            ft_call(0, FT_F_JO0, [ft_bp(0)]),
+        ], ft_ret(0))])
+    let ord_two = ft_mk_fn(m, FT_F_JO2, .Ordinary, [
+        ft_param(0, FT_T_JOB, .Read), ft_param(1, FT_T_JOB, .Read),
+    ], FT_T_UNIT, [FT_T_JOB, FT_T_JOB, FT_T_UNIT, FT_T_UNIT, FT_T_UNIT], [vt_blk(0, [
+        ft_ld(0, 0), ft_cf(2, 0), ft_cf(3, 0), ft_ld(1, 1), ft_cf(4, 1),
+    ], ft_ret(4))])
+    assert infer_job_once_param(m_bare, ord_ok) == .Some(0u32)
+    assert infer_job_once_param(m_bare, ord_dup) is .None
+    assert infer_job_once_param(m_bare, ord_parts) is .None
+    assert infer_job_once_param(m_bare, ord_fwd) is .None
+    let known_ok: Vec<(u32, u32)> = [(FT_F_JO0, 0u32)]
+    let known_bad: Vec<(u32, u32)> = [(FT_F_JO0, 1u32)]
+    assert infer_job_once_param(m_bare, ord_fwd, known_ok.view_of()) == .Some(0u32)
+    assert infer_job_once_param(m_bare, ord_fwd, known_bad.view_of()) is .None
+    assert infer_job_once_param(m_bare, ord_two) == .Some(1u32)
+    // An earlier parameter blocked only on an absent callee header stays `.None` until proved
+    // rather than skipping to a later parameter that a subsequent SCC round could overwrite.
+    let ord_fwd_two = ft_mk_fn(m, FT_F_JO2, .Ordinary, [
+        ft_param(0, FT_T_JOB, .Read), ft_param(1, FT_T_JOB, .Read),
+    ], FT_T_UNIT, [FT_T_UNIT, FT_T_JOB, FT_T_UNIT], [vt_blk(0, [
+        ft_call(0, FT_F_JO0, [ft_bp(0)]), ft_ld(1, 1), ft_cf(2, 1),
+    ], ft_ret(2))])
+    assert infer_job_once_param(m_bare, ord_fwd_two) is .None
+    assert infer_job_once_param(m_bare, ord_fwd_two, known_ok.view_of()) == .Some(0u32)
+    assert infer_job_once_param(m_bare, jo_ok) is .None
 }
 
 priv fn ft_parent_staged_job(m: compiler.BirModule, drop_j: bool) -> compiler.BirFunction {
@@ -1599,6 +1640,41 @@ test "fork verifier: disjoint spans may reuse spill slots, rejecting stale reads
     let d3 = ok_d.clone()
     d3.blocks[2].insts.push(vt_inst(.DropSlot { slot: 3 }))
     ft_bad(m, ft_counted(move d3))
+    // Reject 2 post-seal drops on one branch balanced against 0 on the sibling branch, and a
+    // DropSlot before any store.
+    let skew = ok.clone()
+    skew.blocks[1].insts.push(vt_inst(.DropSlot { slot: 3 }))
+    skew.blocks[1].insts.push(vt_inst(.DropSlot { slot: 3 }))
+    ft_bad(m, ft_counted(move skew))
+    let early = ok.clone()
+    early.blocks[0].insts.push(vt_inst(.DropSlot { slot: 3 }))
+    ft_bad(m, ft_counted(move early))
+    // Accept 1 store followed by 1 post-seal drop on each of two mutually exclusive branches.
+    let bregs: Vec<u32> = [FT_T_FRAME, FT_T_TOK, FT_T_BOOL]
+    let bb0: Vec<compiler.BirInst> = [ft_ld(0, 0), ft_ld(1, 1), ft_ld(2, 2)]
+    let bo = ft_push_spill_span(mut bregs, mut bb0, 0, 1, false, true)
+    let split = ft_mk_fn(m, FT_F_PARENT, .Ordinary, [
+        ft_param(0, FT_T_FRAME, .Read), ft_param(1, FT_T_TOK, .Read),
+        ft_param(2, FT_T_BOOL, .Read),
+    ], FT_T_TASK_U64, bregs, [
+        vt_blk(0, bb0, ft_br(2, 1, 2)),
+        vt_blk(1, [vt_inst(.DropSlot { slot: 3 })], ft_ret(bo)),
+        vt_blk(2, [vt_inst(.DropSlot { slot: 3 })], ft_ret(bo)),
+    ])
+    split.slots.push(ft_slot(3, FT_T_TICKET, .Local))
+    split.slots.push(ft_slot(4, FT_T_U64, .Local))
+    split.slots.push(ft_slot(5, FT_T_JOB, .Temp))
+    split.slots.push(ft_slot(6, FT_T_TASK_U64, .Local))
+    let split_c = ft_counted(move split)
+    if split_c.counted is .Some(own0) {
+        let own = own0.clone()
+        for bi in [1u64, 2u64] {
+            for si in [3u64, 4u64, 5u64] { own.blocks[bi].entry[si] = .Init }
+            own.blocks[bi].insts[0].changes = [compiler.SlotChange { slot: 3, state: .Uninit }]
+        }
+        split_c.counted = .Some(move own)
+    }
+    ft_ok(m, split_c)
     let rep = ok.clone()
     if rep.blocks[2].insts[1].op is .StorePlace { src, .. } {
         rep.blocks[2].insts[1].ownership = .Some(.Replace {

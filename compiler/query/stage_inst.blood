@@ -1107,7 +1107,12 @@ fn inst_solve<R: blood_core.Reads + FrontReads>(mut ctx: R, move input: blood.li
     }
     let entry = one.pop() ?? fail blood_core.ReadFault.Inconsistent
     let timed = FrontReads.profile_on(mut ctx)
-    let planned = match body_plan_unit(blood.Site.Whole, checked, args, entry.env, timed) {
+    let callee_jo = if body_has_job_param(checked.cfg) {
+        body_callee_job_once(entry.base_callees.view_of())
+    } else { [] }
+    let planned = match body_plan_unit(
+        blood.Site.Whole, checked, args, entry.env, timed, callee_jo,
+    ) {
         .Ok(value) => value
         .Err(error) => fail error
     }

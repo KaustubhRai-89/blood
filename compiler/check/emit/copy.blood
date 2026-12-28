@@ -195,12 +195,8 @@ priv fn CfgBuilder.copy_op_finish(mut b: CfgBuilder, m: EmitCopy, move mapped: b
             let id = blood.push_id(mut b.g.closures, move cl)
             blood.cfg.Op.Closure { dst, closure: id, captures }
         }
-        blood.cfg.Op.Intrinsic { dst, row, args, type_args, closure: .Some(closure) } => {
-            let cl = b.g.closure(closure)
-            b.epoch += 1
-            let id = blood.push_id(mut b.g.closures, move cl)
-            blood.cfg.Op.Intrinsic { dst, row, args, type_args, closure: .Some(id) }
-        }
+        // `Op.Intrinsic.closure` is zero-capture, non-inline, and unadapted, so copies in the
+        // same closure table reuse its id instead of duplicating its parameter `LocalId`.
         other => other
     }
 }

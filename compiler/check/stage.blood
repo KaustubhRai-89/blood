@@ -704,11 +704,8 @@ priv fn check_pending_single(
             {
                 if compiler.ForkHelper.from_symbol(ctx.home) is .Some(kind) {
                     s.b.g.header.fork_role = .Helper { kind }
-                } else if ctx.home == "std.tasks.fiber_spawn" {
-                    s.b.g.header.fork_role = .JobOnce { param: 0 }
-                } else if ctx.home == "std.tasks.det_fork_id"
-                    || ctx.home == "std.tasks.pool_fork_id"
-                    || ctx.home == "std.tasks.blocking_fork_id"
+                } else if params.len() >= 2 && ctx.home.starts_with("std.tasks.")
+                    && blood.prove.is_std_tasks_rt_sink_name(ctx.home)
                 {
                     s.b.g.header.fork_role = .JobOnce { param: 1 }
                 }

@@ -445,17 +445,54 @@ priv fn plan_attach_sig_consts(mut m: compiler.BirModule, unit_refs: Vec<blood.U
     }
 }
 
+/// Maps `(slot, param)` entries from already-proved concrete callees' `FactsSig.job_once_param`
+/// onto plain `UnitRef.Slot` ref indices in `unit_refs`.
+priv fn plan_known_job_once(
+    unit_refs: Vec<blood.UnitRef>, callee_job_once: Vec<(u16, u32)>,
+) -> Vec<(u32, u32)> {
+    if callee_job_once.is_empty() { return [] }
+    let out: Vec<(u32, u32)> = []
+    for id in 0..unit_refs.len() {
+        let .Slot { slot, type_args, evidence } = unit_refs[id] else { continue }
+        if slot.forwarded || slot.slots.len() != 1
+            || !type_args.is_empty() || !evidence.is_empty()
+        {
+            continue
+        }
+        let s = slot.slots[0]
+        for (cs, param) in callee_job_once {
+            if cs == s {
+                out.push((id.to_u32(), param))
+                break
+            }
+        }
+    }
+    out
+}
+
 /// Planned -> `emit_bir` -> `infer_and_verify_unit` -> the unit's bytes.
-priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move abi_memo: Option<compiler.AbiMemo>, g: blood.cfg.Cfg, type_args: Vec<blood.TyTree>, env: blood.Sigs, has_linear: bool, timed: bool, mut timing: PlanUnitTiming) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+priv fn plan_finish(
+    move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned,
+    move abi_memo: Option<compiler.AbiMemo>, g: blood.cfg.Cfg, type_args: Vec<blood.TyTree>,
+    env: blood.Sigs, has_linear: bool, timed: bool, mut timing: PlanUnitTiming,
+    callee_job_once: Vec<(u16, u32)>,
+) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
     let t_emit = plan_clock(timed)
     let f_raw = try { blood.cfg.emit_bir(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
     timing.emit_bir_ns = plan_elapsed(timed, t_emit)
     // `plan_attach_sig_consts` only appends `baked`/`const_order`/`consts`, leaving `abi_memo` valid.
     plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
-    if f_raw.fork_role is .Sink | .JobOnce
-        && !blood.prove.is_valid_fork_candidate(write_env.module, f_raw)
-    {
-        f_raw.fork_role = .Ordinary
+    if f_raw.fork_role is .Sink | .JobOnce {
+        if !blood.prove.is_valid_fork_candidate(write_env.module, f_raw) {
+            f_raw.fork_role = .Ordinary
+        }
+    } else if f_raw.fork_role is .Ordinary {
+        let known = plan_known_job_once(write_env.unit_refs, callee_job_once)
+        if blood.prove.infer_job_once_param(write_env.module, f_raw, known.view_of())
+            is .Some(param)
+        {
+            f_raw.fork_role = .JobOnce { param }
+        }
     }
     let t_verify = plan_clock(timed)
     let f = try {
@@ -537,7 +574,10 @@ pub fn plan_unit_bir(checked: blood.own.CheckedBody, env: blood.Sigs) -> Option<
 
 /// Plans a body the one-model checker decided (`blood.own`), over the very graph it judged: its
 /// foreign C calls resolved once, then `blood.own.plan_cfg`, emit and proof.
-pub fn plan_unit(checked: blood.own.CheckedBody, type_args: Vec<blood.TyTree>, env: blood.Sigs, timed: bool = false) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+pub fn plan_unit(
+    checked: blood.own.CheckedBody, type_args: Vec<blood.TyTree>, env: blood.Sigs,
+    timed: bool = false, callee_job_once: Vec<(u16, u32)> = [],
+) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
     let g = checked.cfg
     let st = plan_start(g, env, timed)?
     let timing = PlanUnitTiming { translate_types_ns: st.translate_types_ns }
@@ -552,5 +592,8 @@ pub fn plan_unit(checked: blood.own.CheckedBody, type_args: Vec<blood.TyTree>, e
     let t_cfg = plan_clock(timed)
     let (planned, abi_memo) = blood.own.plan_cfg_with_memo(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
     timing.plan_cfg_ns = plan_elapsed(timed, t_cfg)
-    plan_finish(write_env, planned, move abi_memo, g, type_args, env, st.has_linear, timed, mut timing)?
+    plan_finish(
+        write_env, planned, move abi_memo, g, type_args, env, st.has_linear, timed, mut timing,
+        callee_job_once,
+    )?
 }

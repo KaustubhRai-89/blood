@@ -923,24 +923,7 @@ test "conc refuses a callback's forwarded failure leaving an arm" {
 }
 
 priv fn ct_fork_span_single_block(c: blood.cfg.Cfg) -> bool {
-    let open_bb: Option<u64> = .None
-    let seal_bb: Option<u64> = .None
-    for bi in 0..c.blocks.rows.len() {
-        for oid in c.blocks.rows[bi].ops {
-            match c.ops.rows[blood.Ordinal.index(oid)] {
-                .Intrinsic { row: .ForkOpen, .. } => {
-                    if open_bb is .Some(_) { return false }
-                    open_bb = .Some(bi)
-                }
-                .Intrinsic { row: .ForkSeal, .. } => {
-                    if seal_bb is .Some(_) { return false }
-                    seal_bb = .Some(bi)
-                }
-                _ => ()
-            }
-        }
-    }
-    open_bb is .Some(a) && seal_bb is .Some(b) && a == b
+    ct_all_fork_spans_single_block(c) == 1u64
 }
 
 test "conc fork emits ForkOpen and ForkSeal in one block without inline box alloc or rewrap" {
@@ -2021,7 +2004,7 @@ priv fn ct_all_fork_spans_single_block(c: blood.cfg.Cfg) -> u64 {
     spans
 }
 
-test "conc fork keeps Open..Seal in one block in if, loop, and defer and clones cleanup ids" {
+test "conc fork keeps Open..Seal in one block in if, loop, and defer and reuses cleanup id" {
     let h = "namespace t; fn f(flag: bool, x: u64) -> u64 needs { std.tasks.Tasks }"
     let jo = "std.tasks.Task.join_ok"
     let ib = "if flag { let tk = fork { x }; $jo(move tk) } else { 0 }"
@@ -2039,10 +2022,39 @@ test "conc fork keeps Open..Seal in one block in if, loop, and defer and clones 
     for op in c_df.ops.rows {
         if op is .Intrinsic { row: .ForkOpen, closure: .Some(cid), .. } {
             opens += 1
-            assert seen.insert(cid)
+            let _ = seen.insert(cid)
         }
     }
-    assert opens == n_spans
+    assert opens == n_spans && seen.len() == 1u64
+    // Two-exit deferred owning fork inside an outer fork must lift cleanly without admitting the
+    // shared cleanup closure's parameter LocalId twice.
+    let inner = "scope { $df; if flag { fail t.MyErr {} }; 1u64 }"
+    let join_o = "match std.tasks.Task.join(move o) { .Ok(v) => v, .Err(_) => x }"
+    let (g_nest, sigs) = ct_check_cfg("$h { scope { let o = fork { $inner }; $join_o } }")?
+    let outer_idx: Option<u32> = .None
+    for op in g_nest.ops.rows {
+        if op is .Closure { closure, .. } {
+            outer_idx = .Some(blood.Ordinal.index(closure).to_u32())
+        }
+    }
+    let oi = outer_idx ?? fail emit_malformed()
+    let ph = blood.Hash { a: 771, b: 0, c: 0, d: 0 }
+    let lifted = blood.link.lift_cfg(ph, g_nest, sigs, oi)?
+    let l_spans = ct_all_fork_spans_single_block(lifted.cfg)
+    assert l_spans >= 2u64
+    let l_seen = Set.new<blood.ClosureId>()
+    let l_opens: u64 = 0
+    for op in lifted.cfg.ops.rows {
+        if op is .Intrinsic { row: .ForkOpen, closure: .Some(cid), .. } {
+            l_opens += 1
+            let _ = l_seen.insert(cid)
+        }
+    }
+    assert l_opens == l_spans && l_seen.len() == 1u64
+    // Every closure carried by the lifted outer worker (inner workers and cleanups) lifts too.
+    for ci in 0..lifted.cfg.closures.rows.len() {
+        let _ = blood.link.lift_cfg(lifted.target, lifted.cfg, lifted.env, ci.to_u32())?
+    }
 }
 
 test "own crossing rejects ForkPublish whose type_args length is not 1" {

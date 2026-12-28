@@ -316,27 +316,6 @@ priv fn conc_scope(env: Env, mut s: State, r: Request, limit: Option<u64>, body:
     let body_n = expr(env, mut s, inner)?
     c_leave(env, mut s, depth, body_n, r.expr)?
 }
-/// Emits a compiler-only typed fork intrinsic, optionally attaching a zero-capture cleanup
-/// closure id without creating a `MakeFn` or `MakeStackFn` value.
-priv fn c_fork_intrinsic(
-    env: Env, mut s: State, row: blood.intrinsics.IntrinsicId, args: Vec<CArg>,
-    type_args: Vec<blood.TyId>, closure: Option<blood.ClosureId>, ret: blood.TyId,
-    o: std.meta.Expr,
-) -> u32 fails { blood.Unsupported } {
-    let .Some(pending) = v_intrinsic_operands(env, mut s, row, args)? else {
-        return v_dead(mut s, ret, o)
-    }
-    let operands = v_pass(mut s, pending)
-    v_at(mut s, o.id.to_u32())
-    let dst = s.b.temp(ret)
-    let sites = [st for arg in operands if arg is blood.cfg.Arg.Site { site: st }]
-    let op = blood.cfg.Op.Intrinsic {
-        dst, row, args: operands, type_args: type_args.clone(), closure,
-    }
-    let _ = s.b.activate(move op, sites)?
-    v_temp(mut s, dst, ret, o)
-}
-
 /// Pushes a zero-capture, single-block `|cell: u64| -> ()` cleanup closure dropping `res_ty` at
 /// `cell` via `ForkDropBox` into the current builder's closure table.
 priv fn c_fork_cleanup(
@@ -386,9 +365,9 @@ priv fn conc_fork(
     // The box lives to the last of the worker and its handle; the job needs no
     // additional capture, even if the issuing loop immediately reuses its stack.
     let cell_tok = v_local_use(mut s, cell_l, [], tc.u64_ty, r.expr)
-    let inherited = c_fork_intrinsic(
+    let inherited = v_intrinsic_args(
         env, mut s, .ForkReadToken, [CArg { value: cell_tok, access: .View }],
-        [], .None, tc.token_ty, r.expr,
+        [], tc.token_ty, r.expr,
     )?
     let token = new_view_local(mut s, tc.token_ty)
     c_set(env, mut s, token, inherited)?
@@ -432,10 +411,10 @@ priv fn conc_fork(
         .Some(c_fork_cleanup(env, mut s, tc, res_ty, r.expr)?)
     } else { .None }
     let cell_pub = v_local_use(mut s, cell_l, [], tc.u64_ty, r.expr)
-    let _ = c_fork_intrinsic(
+    let _ = v_intrinsic_args(
         env, mut s, .ForkPublish,
         [CArg { value: cell_pub, access: .View }, CArg { value: outcome_n, access: .Move }],
-        [res_ty], w_cl, tc.unit_ty, r.expr,
+        [res_ty], tc.unit_ty, r.expr, w_cl,
     )?
     let raw_l = c_fork_task(env, mut s, r, tc, frame_l, id, r.expr)?
     // Ahead of the fork: open the outcome box via `ForkOpen` and extract `cell` (ticket field 0).
@@ -448,9 +427,9 @@ priv fn conc_fork(
     let p_cl: Option<blood.ClosureId> = if needs_drop && !s.b.is_dead() {
         .Some(c_fork_cleanup(env, mut s, tc, res_ty, r.expr)?)
     } else { .None }
-    let ticket_n = c_fork_intrinsic(
+    let ticket_n = v_intrinsic_args(
         env, mut s, .ForkOpen, [CArg { value: parent_v, access: .View }],
-        [res_ty], p_cl, ticket_ty, r.expr,
+        [res_ty], ticket_ty, r.expr, p_cl,
     )?
     c_set(env, mut s, ticket_l, ticket_n)?
     let cell_init = v_local_use(
@@ -464,10 +443,10 @@ priv fn conc_fork(
     s.b.close_gap(env.sigs, pre, ExprVal.Temp { temp: done_t }, saved)?
     let raw_mv = c_move(mut s, raw_l, tc.raw_task_ty, r.expr)
     let ticket_v = v_local_use(mut s, ticket_l, [], ticket_ty, r.expr)
-    c_fork_intrinsic(
+    v_intrinsic_args(
         env, mut s, .ForkSeal,
         [CArg { value: raw_mv, access: .Move }, CArg { value: ticket_v, access: .View }],
-        [res_ty], .None, task_ty, r.expr,
+        [res_ty], task_ty, r.expr,
     )?
 }
 @derive(Copy)

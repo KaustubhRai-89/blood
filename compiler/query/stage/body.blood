@@ -105,7 +105,8 @@ priv fn body_refuse<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId, fault
 
 /// Emit only the peer-visible `Access` facet (`ControlFlowLoan`) during transient
 /// `BodyAttemptMode.DeferCaps` (`SolvePass.IterateLoans`) rounds. `CheckedUnit` (and
-/// `body_plan_unit`) is deferred to the final `SolvePass.VerifyLoans` pass: no `.Access` producer
+/// `body_plan_unit`, except for concrete `JobOnce` candidates whose `FactsSig.job_once_param` is
+/// peer-visible) is deferred to the final `SolvePass.VerifyLoans` pass: no `.Access` producer
 /// reads `CheckedUnit`, and `IterateLoans` outputs are never accepted into the cache
 /// (`solve_rounds` always transitions to `VerifyLoans` before `accept_task`).
 priv fn body_publish_summary(move facts_sig: BodyFactsSig) -> Vec<blood_core.Output> {
@@ -318,7 +319,7 @@ priv struct BodyShape { priv is_template: bool, priv has_closures: bool, priv ha
 
 /// How one `Access` attempt runs: directly with capability checks and `CheckedUnit` sealing,
 /// collecting a grouped pure-function SCC, or iterating a joint SCC fixpoint with capability
-/// refusals, `body_plan_unit`, and `CheckedUnit` packing deferred until `SolvePass.VerifyLoans`
+/// refusals, non-`JobOnce` `body_plan_unit`, and `CheckedUnit` packing deferred until `VerifyLoans`
 /// checks and seals every member against the converged peer loans.
 @derive(Copy)
 priv enum BodyAttemptMode {
@@ -893,14 +894,26 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     match move judged {
         .Ok(checked) => {
             body_mask_host_reach(mut ctx, id, mut checked.facts.sig)?
+            let job_cand = !is_template && row.env.shells.len() == 0 && body_has_job_param(cfg)
+            let callee_jo = if job_cand {
+                body_callee_job_once(row.base_callees.view_of())
+            } else { [] }
             if !check_caps {
+                // Keep `DeferCaps` `ControlFlowLoan` bytes identical to `Direct` when a concrete
+                // function can carry or derive `JobOnce`.
+                if job_cand {
+                    let root = body_root_site(cfg)
+                    if body_plan_unit(root, checked, [], row.env, false, callee_jo) is .Ok(p) {
+                        body_stamp_job_once(mut checked.facts.sig, p.function.fork_role)
+                    }
+                }
                 if timed { FrontReads.note_access(mut ctx, ap, 0) }
                 body_publish_summary(BodyFactsSig { sig: Option.Some { value: checked.facts.sig } })
             } else {
                 let pt = blood.link.PlanUnitTiming {}
                 let fin = body_finish(
                     id, def_hash, move cfg, move slot_lineages, move slot_hashes,
-                    shape, move checked, row.env, timed, mut pt,
+                    shape, move checked, row.env, timed, mut pt, callee_jo,
                 )
                 if timed {
                     body_fold_plan_timing(mut ap, pt)
@@ -956,6 +969,7 @@ priv fn body_finish(
     plan_env: blood.Sigs,
     timed: bool,
     mut timing: blood.link.PlanUnitTiming,
+    callee_job_once: Vec<(u16, u32)> = [],
 ) -> Result<Vec<blood_core.Output>, ConductFault> from {} {
     let lin = as_lineage(id)
     let BodyShape { is_template, has_closures, has_contract_bounds } = shape
@@ -979,10 +993,11 @@ priv fn body_finish(
     }
     let keep_cfg = has_closures || blood.own.cfg_has_elided_nonplain_layer_state(cfg, plan_env)
     let kept = body_unit_cfg(move cfg, keep_cfg)
-    match body_plan_unit(root, checked, [], plan_env, timed) {
+    match body_plan_unit(root, checked, [], plan_env, timed, callee_job_once) {
         .Ok(planned) => {
-            let blood.link.PlanUnitResult { unit, timing: pt, .. } = move planned
+            let blood.link.PlanUnitResult { unit, function, timing: pt, .. } = move planned
             timing = pt
+            body_stamp_job_once(mut checked.facts.sig, function.fork_role)
             let facts_sig = BodyFactsSig { sig: Option.Some { value: checked.facts.sig } }
             .Ok(body_publish(
                 lin, def_hash, .Concrete { cfg: kept, slot_lineages, unit }, move facts_sig,
