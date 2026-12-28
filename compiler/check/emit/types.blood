@@ -824,9 +824,9 @@ priv fn emit_retype_graph_in(mut g: blood.cfg.Cfg, map: Vec<blood.TyId>) {
                         for type_arg in mut type_args { type_arg = emit_ty_at(map, type_arg) }
                         blood.cfg.Op.Call { dst, callee, args, type_args, evidence, conventions }
                     }
-                    blood.cfg.Op.Intrinsic { dst, row, args, type_args } => {
+                    blood.cfg.Op.Intrinsic { dst, row, args, type_args, closure } => {
                         for type_arg in mut type_args { type_arg = emit_ty_at(map, type_arg) }
-                        blood.cfg.Op.Intrinsic { dst, row, args, type_args }
+                        blood.cfg.Op.Intrinsic { dst, row, args, type_args, closure }
                     }
                     other => other
                 }

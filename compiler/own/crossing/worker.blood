@@ -374,7 +374,8 @@ priv fn cx_spawn(
     let cl = g.closure(ci)
     let child_memo = type_memo_new()
     for body_op in cl.body.ops.rows {
-        if body_op is .Intrinsic { row: .CellStoreAt, type_args, .. } && type_args.len() == 1 {
+        if body_op is .Intrinsic { row: .CellStoreAt | .ForkPublish, type_args, .. } {
+            if type_args.len() != 1 { fail sg_malformed(n) }
             if !cx_meets(cl.body, env, mut child_memo, type_args[0], .Portable, mut bounds)? {
                 return .Some(cx_worker_diag(site, .CaptureNotPortable))
             }

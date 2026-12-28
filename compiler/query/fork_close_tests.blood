@@ -224,3 +224,194 @@ test "check stamps ForkRole.Helper only for vouched non-external std package" {
         }
     }
 }
+
+priv fn fqc_unit_role(
+    store: str, cache: str, trust: blood.PackageTrust, path: str, src: str, key: str,
+) -> compiler.ForkRole
+    needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+    fails {
+        std.sys.IoError, blood.store_v2.DiskFault, QueryFault, blood.drive.ImportFault,
+        blood_core.ReadFault, blood.Unsupported, std.Malformed, std.NotFound,
+    }
+{
+    std.sys.Fs.make_dir_all(cache)?
+    cct_init_store(store)?
+    let pkgs: Vec<(str, blood.PkgMeta)> = [("std", cct_pkg("std", true, trust, ""))]
+    let (owner, ids) = cct_prepare(store, pkgs, [(path.clone(), "std", src.clone())])?
+    let id = ids.get_cloned(key) ?? fail std.NotFound {}
+    let prod = member_product(id, .Instance)
+    let req = cct_req(.Roots([prod]), pkgs, cache, .Incremental, 1)
+    req.index = .Selection
+    let cs = QuerySession.check(move owner, req)?
+    defer cs.close()
+    assert cs.is_clean()
+    let raw = cs.output(prod, .CheckedUnit)? ?? fail std.NotFound {}
+    let ib = decode_instance_body(raw.view_of())?
+    blood.link.decode_unit_parts(ib.id, ib.unit, ib.refs, ib.unit.body)?.fork_role
+}
+
+test "check stamps JobOnce on vouched std.tasks helpers and downgrades multi-use bodies" {
+    let ok_src = """
+namespace std.tasks
+pub fn fiber_spawn(job: || -> ()) -> u64 { job(); 1u64 }
+pub fn det_fork_id(x: u64, job: || -> ()) -> u64 { job(); x }
+pub fn pool_fork_id(x: u64, job: || -> ()) -> u64 { job(); x }
+pub fn blocking_fork_id(x: u64, job: || -> ()) -> u64 { job(); x }
+"""
+    let bad_src = """
+namespace std.tasks
+pub fn det_fork_id(x: u64, job: || -> ()) -> u64 { job(); job(); x }
+"""
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let p = "std/tasks.blood"
+            assert fqc_unit_role("/j0", "/jc0", .Std, p, ok_src, "std:std.tasks.fiber_spawn")?
+                == .JobOnce { param: 0 }
+            assert fqc_unit_role("/j1", "/jc1", .Std, p, ok_src, "std:std.tasks.det_fork_id")?
+                == .JobOnce { param: 1 }
+            assert fqc_unit_role("/j2", "/jc2", .Std, p, ok_src, "std:std.tasks.pool_fork_id")?
+                == .JobOnce { param: 1 }
+            assert fqc_unit_role("/j3", "/jc3", .Std, p, ok_src, "std:std.tasks.blocking_fork_id")?
+                == .JobOnce { param: 1 }
+            assert fqc_unit_role("/j4", "/jc4", .User, p, ok_src, "std:std.tasks.det_fork_id")?
+                is .Ordinary
+            assert fqc_unit_role("/j5", "/jc5", .Std, p, bad_src, "std:std.tasks.det_fork_id")?
+                is .Ordinary
+        }
+    }
+}
+
+test "check stamps Sink on conforming Tasks.fork layers and downgrades hostile ones" {
+    let src = """
+namespace std.tasks
+pub enum Opt<T> { None, Some { value: T } }
+pub enum Res<T, E> { Ok { value: T }, Err { error: E } }
+pub struct NoError {}
+pub struct ScopeFrame { pub x: u64 }
+priv struct TaskInner<T, E> {
+    cancel_addr: u64, task_id: u64, cell: u64, outcome: Opt<Res<T, E>>,
+}
+pub linear struct Task<T, E> { priv inner: TaskInner<T, E> }
+priv fn mk() -> Task<(), NoError> {
+    Task { inner: TaskInner { cancel_addr: 0, task_id: 0, cell: 0, outcome: .None } }
+}
+pub service Tasks {
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError>
+}
+pub layer Good: Tasks {
+    fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { job(); mk() }
+}
+pub layer Bad: Tasks {
+    fn fork(_frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { job(); job(); mk() }
+}
+priv fn done(move t: Task<(), NoError>) { let Task { inner: _ } = move t }
+pub fn run_good() {
+    let sf = ScopeFrame { x: 0 }
+    provide { Tasks = Good } { done(Tasks.fork(sf, || -> () { () })) }
+}
+pub fn run_bad() {
+    let sf = ScopeFrame { x: 0 }
+    provide { Tasks = Bad } { done(Tasks.fork(sf, || -> () { () })) }
+}
+"""
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/sc")?
+            cct_init_store("/ss")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [("std", cct_pkg("std", true, .Std, ""))]
+            let (owner, ids) = cct_prepare("/ss", pkgs, [("std/tasks.blood", "std", src)])?
+            let g_id = ids.get_cloned("std:std.tasks.run_good") ?? fail std.NotFound {}
+            let b_id = ids.get_cloned("std:std.tasks.run_bad") ?? fail std.NotFound {}
+            let rg = member_product(g_id, .Link)
+            let rb = member_product(b_id, .Link)
+            let req = cct_req(.Roots([rg, rb]), pkgs, "/sc", .Incremental, 1)
+            req.index = .Selection
+            let cs = QuerySession.check(move owner, req)?
+            defer cs.close()
+            assert cs.is_clean()
+            let g_sinks: u64 = 0
+            let g_seen: u64 = 0
+            for row in cs.selected_link(rg)?.units {
+                let raw = cs.output(row.key.instance(), .CheckedUnit)? ?? continue
+                g_seen += 1
+                let ib = decode_instance_body(raw.view_of())?
+                let f = blood.link.decode_unit_parts(ib.id, ib.unit, ib.refs, ib.unit.body)?
+                if f.fork_role is .Sink { g_sinks += 1 }
+            }
+            let b_sinks: u64 = 0
+            let b_seen: u64 = 0
+            for row in cs.selected_link(rb)?.units {
+                let raw = cs.output(row.key.instance(), .CheckedUnit)? ?? continue
+                b_seen += 1
+                let ib = decode_instance_body(raw.view_of())?
+                let f = blood.link.decode_unit_parts(ib.id, ib.unit, ib.refs, ib.unit.body)?
+                if f.fork_role is .Sink { b_sinks += 1 }
+            }
+            assert g_seen >= 2 && b_seen == g_seen
+            assert g_sinks == 1 && b_sinks == 0
+        }
+    }
+}
+
+priv fn fqc_inst(move op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { op, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+}
+
+test "unit_call_target_masks keeps Fork cleanup callees live on every OS" {
+    let h_self = cft_hash(9300)
+    let h_win = cft_hash(9301)
+    let h_cl_open = cft_hash(9302)
+    let h_cl_pub = cft_hash(9303)
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit, .Scalar { scalar: .U8 }, .Bool, .Scalar { scalar: .U64 },
+    ]
+    let f = compiler.BirFunction {
+        counted: .None, def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0, slots: [],
+        reg_types: [1, 1, 2, 0, 3, 3, 0],
+        blocks: [
+            compiler.BirBlock {
+                id: 0, label: "", loop_origin: .None,
+                insts: [
+                    fqc_inst(.TargetOs { dst: 0 }),
+                    fqc_inst(.Const { dst: 1, value: .Scalar { scalar: .U8, bits: 2 } }),
+                    fqc_inst(.Binary { dst: 2, operand_ty: 1, op: .Eq, lhs: 0, rhs: 1 }),
+                ],
+                term: .Branch { cond: 2, then_bb: 1, else_bb: 2, weights: .None },
+            },
+            compiler.BirBlock {
+                id: 1, label: "", loop_origin: .None,
+                insts: [
+                    fqc_inst(.Call { dst: 3, callee: 1, args: [] }),
+                    fqc_inst(.Const { dst: 4, value: .Scalar { scalar: .U64, bits: 0 } }),
+                    fqc_inst(.Fork {
+                        step: .Open { dst: 5, payload_ty: 0, token: 4, cleanup: .Some(2) },
+                    }),
+                    fqc_inst(.Fork {
+                        step: .Publish {
+                            cell: 4, payload_ty: 0, outcome: .Value { reg: 4 }, cleanup: .Some(3),
+                        },
+                    }),
+                ],
+                term: .Jump { target: 2 },
+            },
+            compiler.BirBlock {
+                id: 2, label: "", loop_origin: .None,
+                insts: [fqc_inst(.Const { dst: 6, value: .Unit })],
+                term: .Return { value: 6, origin: .None },
+            },
+        ],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    let refs: Vec<Option<blood.Hash>> = [
+        .Some(h_self), .Some(h_win), .Some(h_cl_open), .Some(h_cl_pub),
+    ]
+    let code = Set.new<blood.Hash>()
+    let _ = code.insert(h_win)
+    let _ = code.insert(h_cl_open)
+    let _ = code.insert(h_cl_pub)
+    let masks = unit_call_target_masks(f, types, refs, code) ?? fail std.NotFound {}
+    assert masks.get_cloned(h_win) == .Some(4u8)
+    assert masks.get_cloned(h_cl_open) == .Some(255u8)
+    assert masks.get_cloned(h_cl_pub) == .Some(255u8)
+}

@@ -368,12 +368,14 @@ priv fn fk_check_header(cx: ForkCx, mut om: OwnMemo) fails { BirFault } {
 
 /// Exact permitted-use counts proving confined values never escape or alias.
 /// `conf_r`: 0 = unconfined, `u64.MAX` = confined (no single consumer), `g + 1` = consuming inst.
-/// `conf_s`: 0 = unconfined, 1 = read-only param slot (no `changes`), 2 = single spill slot.
+/// `conf_s`: 0 = unconfined, 1 = read-only param slot (no `changes`), 2 = span-confined spill slot
+/// (reusable across disjoint spans, such as copied `defer` exits; each span stores before reading).
 /// In `Worker`/`Cleanup`, slot 0 is checked both ways: every slot-0 use must be an unprojected
 /// non-`Take` load, and every loaded register enters `s0_reg` so only fork ops may read it.
 priv struct ForkUses {
     reg_reads: Vec<u32>, perm_r: Vec<u32>, conf_r: Vec<u64>,
-    slot_uses: Vec<u32>, slot_drops: Vec<u32>, perm_s: Vec<u32>, conf_s: Vec<u8>,
+    slot_uses: Vec<u32>, slot_drops: Vec<u32>, priv slot_stores: Vec<u32>,
+    perm_s: Vec<u32>, conf_s: Vec<u8>,
     bad_own: Vec<bool>, s0_reg: Vec<bool>,
 }
 priv fn fk_mark_bad_own(own: Option<compiler.OwnershipOp>, mut bad: Vec<bool>) {
@@ -394,7 +396,7 @@ priv fn fk_collect_uses(f: compiler.BirFunction, cfg: BirCfg, track_s0: bool) ->
     let su = Vec.filled(ns, 0u32)
     let u = ForkUses {
         reg_reads: Vec.filled(nr, 0), perm_r: Vec.filled(nr, 0), conf_r: Vec.filled(nr, 0),
-        slot_uses: [], slot_drops: Vec.filled(ns, 0),
+        slot_uses: [], slot_drops: Vec.filled(ns, 0), slot_stores: Vec.filled(ns, 0),
         perm_s: Vec.filled(ns, 0), conf_s: Vec.filled(ns, 0),
         bad_own: Vec.filled(ns, false), s0_reg: Vec.filled(if track_s0 { nr } else { 0 }, false),
     }
@@ -422,7 +424,7 @@ priv fn fk_collect_uses(f: compiler.BirFunction, cfg: BirCfg, track_s0: bool) ->
     u
 }
 
-/// Tracks one confined parent value (`ticket`, `cell`, or `raw_task`) across at most one
+/// Tracks one confined parent value (`ticket`, `cell`, `job`, or `raw_task`) across at most one
 /// `Ordinary` `Temp`/`Local` spill slot so lowering may stage it once before the next step.
 @derive(Copy)
 priv struct ForkVal {
@@ -432,8 +434,9 @@ priv struct ForkVal {
 @derive(Copy)
 priv enum ForkPhase { Idle, Open, Armed, Spawned }
 priv struct ForkSpan {
-    phase: ForkPhase = .Idle, got_cell: bool = false, pty: u32 = 0, job: u32 = FORK_NONE,
-    t: ForkVal = ForkVal {}, c: ForkVal = ForkVal {}, r: ForkVal = ForkVal {},
+    phase: ForkPhase = .Idle, got_cell: bool = false, pty: u32 = 0,
+    t: ForkVal = ForkVal {}, c: ForkVal = ForkVal {},
+    job: ForkVal = ForkVal {}, r: ForkVal = ForkVal {},
 }
 priv fn fk_use_r(mut u: ForkUses, r: u32, g: u64) {
     u.perm_r[r.to_u64()] += 1
@@ -448,6 +451,7 @@ priv fn fk_val_store(mut v: ForkVal, mut u: ForkUses, src: u32, s: u32, g: u64) 
         fk_use_r(mut u, src, g)
         u.conf_s[s.to_u64()] = 2
         u.perm_s[s.to_u64()] += 1
+        u.slot_stores[s.to_u64()] += 1
         v.slot = s
     }
 }
@@ -469,10 +473,14 @@ priv fn fk_span_mem(
             && !(inst.ownership is .Some(.Replace)) => {
             let s = place.root
             let su = s.to_u64()
-            if su >= f.slots.len() || u.conf_s[su] != 0 || !(f.slots[su].kind is .Temp | .Local)
-                || !(f.slots[su].ownership is .Ordinary) { return true }
+            if su >= f.slots.len() || u.conf_s[su] == 1 || !(f.slots[su].kind is .Temp | .Local)
+                || !(f.slots[su].ownership is .Ordinary)
+                || s == sp.t.slot || s == sp.c.slot || s == sp.job.slot || s == sp.r.slot {
+                return true
+            }
             if !sp.got_cell { fk_val_store(mut sp.t, mut u, src, s, g) }
             if sp.phase is .Open { fk_val_store(mut sp.c, mut u, src, s, g) }
+            if sp.phase is .Armed { fk_val_store(mut sp.job, mut u, src, s, g) }
             if sp.phase is .Spawned { fk_val_store(mut sp.r, mut u, src, s, g) }
         }
         .LoadPlace { dst, place } if place.projections.len() == 0 => {
@@ -492,6 +500,14 @@ priv fn fk_span_mem(
         .TakeSlot { dst, slot } => {
             if sp.got_cell { fk_val_load(mut sp.t, mut u, slot, dst, true) }
             if sp.phase is .Spawned { fk_val_load(mut sp.r, mut u, slot, dst, true) }
+        }
+        .DropSlot { slot } => {
+            if (slot == sp.t.slot && (!sp.got_cell || sp.t.load == FORK_NONE))
+                || (sp.phase is .Open && slot == sp.c.slot && sp.c.load == FORK_NONE)
+                || (sp.phase is .Armed && slot == sp.job.slot)
+                || (slot == sp.r.slot && sp.r.load == FORK_NONE) {
+                return false
+            }
         }
         .ExtractField { dst, base, field_idx: 0, .. } if sp.phase is .Open && !sp.got_cell
             && fk_val_has(sp.t, base) && (sp.t.slot == FORK_NONE || !sp.t.taken) => {
@@ -536,7 +552,7 @@ priv fn fk_span_arm(
         sp.c.load = FORK_NONE
     } else { u.perm_s[sp.c.slot.to_u64()] += 1 }
     u.conf_r[dst.to_u64()] = std.u64.MAX
-    sp.job = dst
+    sp.job = ForkVal { reg: dst }
     sp.phase = .Armed
     true
 }
@@ -546,8 +562,14 @@ priv fn fk_span_spawn(
 ) -> bool {
     let .Call { dst, callee, args } = op else { return false }
     if !(sp.phase is .Armed) || args.len() < 2 { return true }
-    let .ByValue { reg, convention: .Read } = args[1] else { return true }
-    if reg != sp.job { return true }
+    let hit = match args[1] {
+        .ByValue { reg, convention: .Read } => fk_val_has(sp.job, reg)
+        .ByPlace { place, convention: .Read } => sp.job.slot != FORK_NONE
+            && sp.job.load == FORK_NONE && place.root == sp.job.slot
+            && place.projections.len() == 0
+        _ => false
+    }
+    if !hit { return true }
     let a0 = match args[0] {
         .ByValue { reg: r, convention: .Read } => cx.f.reg_types[r.to_u64()]
         .ByPlace { place, convention: .Read } => compiler.place_ty(cx.f, place)
@@ -563,7 +585,8 @@ priv fn fk_span_spawn(
             .None => !cx.req
         }
     if !ok { return false }
-    fk_use_r(mut u, reg, g)
+    if args[1] is .ByValue { reg, .. } { fk_use_r(mut u, reg, g) }
+    else { u.perm_s[sp.job.slot.to_u64()] += 1 }
     u.conf_r[dst.to_u64()] = std.u64.MAX
     sp.r.reg = dst
     sp.phase = .Spawned
@@ -694,7 +717,10 @@ priv fn fk_check_confined(f: compiler.BirFunction, cfg: BirCfg, u: ForkUses) -> 
         if k == 0 { continue }
         let ok = !u.bad_own[s] && if k == 1 {
             u.slot_drops[s] == 0 && u.slot_uses[s] == u.perm_s[s]
-        } else { u.slot_drops[s] <= 1 && u.slot_uses[s] == u.perm_s[s] + u.slot_drops[s] }
+        } else {
+            u.slot_drops[s] <= u.slot_stores[s]
+                && u.slot_uses[s] == u.perm_s[s] + u.slot_drops[s]
+        }
         if !ok { return false }
     }
     fk_counted_ok(f, u.conf_r, u.conf_s, u.s0_reg, .CellSlot0)
@@ -902,6 +928,17 @@ priv fn fk_scan_targets(cx: ForkCx, abi: compiler.AbiMemo) -> bool fails { BirFa
         }
     }
     has_fork
+}
+
+/// Whether a pre-pack `Sink` or `JobOnce` candidate passes structural and local at-most-once
+/// job-forwarding checks under `CallHeaders.Optional` with deferred fork layouts (pre-pack
+/// structural check only, not full `infer_and_verify_unit`). `plan_unit` calls this to downgrade
+/// non-conforming `Tasks.fork` layers (such as hostile `par_*` test layers) to `ForkRole.Ordinary`
+/// before `infer_and_verify_unit`; any unrelated structural fault still fails there.
+pub fn is_valid_fork_candidate(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
+    if !(f.fork_role is .Sink | .JobOnce) { return false }
+    let om = OwnMemo { has_entry: false, defer_fork_layouts: true, ..own_memo(m) }
+    (try build_bir_cfg_structural(m, f, mut om, false, false)) is .Ok(_)
 }
 
 priv fn verify_bir_fork_structural(
