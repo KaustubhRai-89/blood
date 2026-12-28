@@ -249,7 +249,7 @@ pub enum Cmd {
         id: str,
         @cli.Command(help: "Repository root for build (default: .)", value_name: "DIR")
         root: Option<str>,
-        @cli.Command(help: "Compiler X.Y.Z version for build (default: compiler/ir/version.blood)", value_name: "VER")
+        @cli.Command(help: "Compiler X.Y.Z version for build (default: compiler/ir/version.blood)", value_name: "VERSION")
         compiler_version: Option<str>,
         @cli.Command(help: "Compiler digest for build (sha256:<64 lower hex>)", value_name: "DIGEST")
         compiler_hash: Option<str>,
