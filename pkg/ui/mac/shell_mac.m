@@ -2420,19 +2420,19 @@ static void detach_appkit(MacShell *s) {
 // Installs standard macOS App, Edit, View, and Window menus. Edit items target the first responder
 // (target = nil) so embedded native subviews (e.g. WKWebView, NSTextView) and auxiliary NSWindows
 // receive standard Cmd+Z/X/C/V/A shortcuts through [NSApp sendEvent:].
-static void build_native_menus(UiAppDelegate *del, NSString *title) {
+static void build_native_menus(UiAppDelegate *del, NSString *app_name) {
     NSMenu *menubar = [[NSMenu alloc] init];
     [NSApp setMainMenu:menubar];
 
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     [menubar addItem:appItem];
-    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:title];
-    [appMenu addItemWithTitle:[@"Hide " stringByAppendingString:title] action:@selector(hide:) keyEquivalent:@"h"];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:app_name];
+    [appMenu addItemWithTitle:[@"Hide " stringByAppendingString:app_name] action:@selector(hide:) keyEquivalent:@"h"];
     NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
     hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:[@"Quit " stringByAppendingString:title] action:@selector(cmdQuit:) keyEquivalent:@"q"].target = del;
+    [appMenu addItemWithTitle:[@"Quit " stringByAppendingString:app_name] action:@selector(cmdQuit:) keyEquivalent:@"q"].target = del;
     [appItem setSubmenu:appMenu];
 
     NSMenuItem *editItem = [[NSMenuItem alloc] init];
@@ -2615,14 +2615,55 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
     return false;
 }
 
-static void ensure_app_initialized(NSString *title) {
+static NSString *bundle_nonempty_string(NSBundle *bundle, NSString *key) {
+    NSDictionary *dicts[2] = { bundle.localizedInfoDictionary, bundle.infoDictionary };
+    for (size_t i = 0; i < 2; i++) {
+        id val = dicts[i][key];
+        if ([val isKindOfClass:[NSString class]] && ((NSString *)val).length > 0) {
+            return (NSString *)val;
+        }
+    }
+    return nil;
+}
+
+static NSString *resolve_app_name(NSBundle *bundle) {
+    NSString *name = bundle_nonempty_string(bundle, @"CFBundleDisplayName");
+    if (!name) name = bundle_nonempty_string(bundle, @"CFBundleName");
+    if (!name) name = [[NSProcessInfo processInfo] processName];
+    return name ? name : @"";
+}
+
+static bool bundle_info_bool(NSDictionary *info, NSString *key) {
+    id val = info[key];
+    if ([val isKindOfClass:[NSNumber class]]) return [(NSNumber *)val boolValue] != NO;
+    if ([val isKindOfClass:[NSString class]]) return [(NSString *)val boolValue] != NO;
+    return false;
+}
+
+static NSApplicationActivationPolicy initial_activation_policy(NSDictionary *info) {
+    if (bundle_info_bool(info, @"LSBackgroundOnly")) {
+        return NSApplicationActivationPolicyProhibited;
+    }
+    if (bundle_info_bool(info, @"LSUIElement")) {
+        return NSApplicationActivationPolicyAccessory;
+    }
+    return NSApplicationActivationPolicyRegular;
+}
+
+static void ensure_app_initialized(void) {
     if (g_app_inited) return;
     [NSApplication sharedApplication];
     NSWindow.allowsAutomaticWindowTabbing = NO;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSApplicationActivationPolicy policy = initial_activation_policy(bundle.infoDictionary);
+    if (policy == NSApplicationActivationPolicyRegular &&
+        [NSApp activationPolicy] == NSApplicationActivationPolicyAccessory) {
+        policy = NSApplicationActivationPolicyAccessory;
+    }
+    [NSApp setActivationPolicy:policy];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
-    build_native_menus(g_app_delegate, title);
+    build_native_menus(g_app_delegate, resolve_app_name(bundle));
     [NSApp finishLaunching];
     // Install after finishLaunching so AppKit does not replace it with its default quit handler.
     [[NSAppleEventManager sharedAppleEventManager]
@@ -2761,7 +2802,19 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             : nil;
         // A title that is not UTF-8 still names the window: the process's own name stands in.
         if (!tstr || tstr.length == 0) tstr = [[NSProcessInfo processInfo] processName];
-        ensure_app_initialized(tstr);
+        ensure_app_initialized();
+        NSApplicationActivationPolicy policy = [NSApp activationPolicy];
+        // AppKit forbids creating windows or activating while LSBackgroundOnly stays Prohibited.
+        if (policy == NSApplicationActivationPolicyProhibited &&
+            bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly")) {
+            (void)ui_host_table_release(&g_shells, handle, wake_shell_for_close);
+            pthread_cond_destroy(&s->cv);
+            pthread_mutex_destroy(&s->a11y_mu);
+            pthread_mutex_destroy(&s->mu);
+            free(s);
+            return 0;
+        }
+        s->dock_icon_visible = (policy == NSApplicationActivationPolicyRegular);
         s->launch_prev_pid = g_launch_prev_pid;
 
         UiWinDelegate *del = [[UiWinDelegate alloc] init];
@@ -4241,17 +4294,21 @@ uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) {
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     if (!s || visible > 1u) return 0;
-    s->dock_icon_visible = visible != 0;
-    if (s->headless) return 1;
+    bool want = visible != 0;
+    if (s->headless) {
+        s->dock_icon_visible = want;
+        return 1;
+    }
     bool ok = false;
     @autoreleasepool {
-        NSApplicationActivationPolicy policy = s->dock_icon_visible
+        NSApplicationActivationPolicy policy = want
             ? NSApplicationActivationPolicyRegular
             : NSApplicationActivationPolicyAccessory;
         s->changing_policy = true;
         ok = [NSApp setActivationPolicy:policy];
         s->changing_policy = false;
     }
+    if (ok) s->dock_icon_visible = want;
     return ok ? 1u : 0u;
 }
 
