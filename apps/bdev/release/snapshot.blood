@@ -207,12 +207,25 @@ priv fn snap_check_layout_dirs(out_dir: str, rels: [str], mode: SnapDirMode) nee
     }
 }
 
-/// Rejects incomplete Windows prefixes and non-verbatim `..` segments so Win32's lexical `..`
-/// folding (before symlink expansion) cannot diverge from `std.sys.Fs.resolve` during containment.
+/// Rejects Windows path forms whose resolution or `/`-joining can diverge from
+/// `std.sys.Fs.resolve` during containment: incomplete prefixes, unanchored drive-relative paths,
+/// verbatim/device namespaces (where `/` is literal), ambiguous leading separators, and `..`.
 priv fn snap_reject_win_parent(label: str, path: str) fails { SnapError } {
     let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
     if !std.path.win_prefix_is_complete(path, wp) {
         fail snap_error("${label} '${bdev_escape_path(path)}' has an incomplete Windows path prefix")
+    }
+    match wp.kind {
+        .DriveRel => fail snap_error("${label} '${bdev_escape_path(path)}' must not be a drive-relative path on Windows"),
+        .Device | .Verbatim | .VerbatimDrive | .VerbatimUnc => {
+            fail snap_error("${label} '${bdev_escape_path(path)}' must not use a Windows verbatim or device namespace path")
+        },
+        .Rooted => {
+            if path.len() >= 2u64 && std.path.is_sep_in(std.path.PathFlavor.Windows, path.byte(1u64)) {
+                fail snap_error("${label} '${bdev_escape_path(path)}' has an ambiguous leading Windows path separator")
+            }
+        },
+        .Relative | .DriveAbs | .Unc => {},
     }
     if std.path.win_has_parent_segment(path, wp) {
         fail snap_error("${label} '${bdev_escape_path(path)}' must not contain '..' segments on Windows")
