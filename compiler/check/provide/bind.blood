@@ -8,7 +8,11 @@ pub fn provide_is_plain_bits(env: Env, mut s: State, t: blood.TyId, at: blood.Si
 
 priv fn provide_param_move_val(env: Env, mut s: State, n: u32, arg: std.meta.CallArg, pty: blood.TyId) -> u32 fails { blood.Unsupported } {
     let explicit = arg.convention is std.meta.Convention.Move
-    let move_it = if explicit { true } else { !provide_is_plain_bits(env, mut s, pty, site(arg.value))? }
+    let move_it = if explicit {
+        true
+    } else {
+        !call_type_ok(env, mut s, pty, .Bits, site(arg.value))?
+    }
     if !move_it { return n }
     match s.vals[n.to_u64()].shape {
         VShape.Use { place, access: blood.Binder.View, copy: false } => {
@@ -552,7 +556,7 @@ priv fn provide_step_call(env: Env, mut s: State, r: Request, owner_path: blood.
                 else { agg_default_value(env, mut s, req, owner_path, owner_sig, args_subst([]), args[i], arg_mode, p.binder, call.to_u64())? }
         }
         // Layer step signing accepts explicit `move CONST` and `SigValue.Call` drops the written
-        // convention; `layer_check_steps` rejects omitted `move` at the layer declaration.
+        // convention; `layer_check_steps` rejects omitted `move` on non-`PlainBits` consts.
         checked.push(call_arg_checked(env, mut s, req, ct, mut inf, p, m, arg_n, p.binder, hint, origin)?)
     }
     if args.len() < params.len() {
@@ -570,9 +574,9 @@ priv fn provide_step_call(env: Env, mut s: State, r: Request, owner_path: blood.
 }
 
 /// Canonical layer slot `slot` (constructor parameter or earlier `let` field) of provider `index`
-/// as a step call's argument: read through a `view` parameter, taken whole by a `move` one when
-/// the slot is owned and not `PlainBits`. No step changes a field in place: its operations read it
-/// for as long as the `provide` lasts.
+/// as a step call's argument: read through a `view` parameter, copied when `std.Copy` (`Bits`),
+/// and otherwise taken whole by a `move` one when the slot is owned. No step changes a field in
+/// place: its operations read it for as long as the `provide` lasts.
 priv fn provide_state_arg(env: Env, mut s: State, r: Request, owner_sig: blood.Sig, index: u64, slot: u32, binder: blood.Binder, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     let blood.SigNode.Layer { params, state, .. } = owner_sig.node else { fail missing(at, blood.Construct.Malformed) }
@@ -588,7 +592,7 @@ priv fn provide_state_arg(env: Env, mut s: State, r: Request, owner_sig: blood.S
         blood.Binder.View => scalar_read(mut s, lid, origin)?
         blood.Binder.Move => {
             let t = s.b.g.locals.rows[lid.to_u64()].ty
-            if provide_is_plain_bits(env, mut s, t, at)? {
+            if call_type_ok(env, mut s, t, .Bits, at)? {
                 scalar_read(mut s, lid, origin)?
             } else if !slot_is_owned {
                 fail reject(at, blood.Code.MovedReadParam, [blood.DiagArg.Num { n: su }])

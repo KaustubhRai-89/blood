@@ -152,4 +152,9 @@ pub fn bad() -> u64 {
 }
 """
     assert copy_view_verdict(clobber_src, ".bad")? == "live_view"
+    let write_slice_src = """
+pub fn write_slice(move s: [u8]) { s[0] = 1u8 }
+pub fn bad(s: [u8]) { write_slice(s) }
+"""
+    assert copy_view_verdict(write_slice_src, ".bad")? == "cannot_mutate_immutable_borrow"
 }
