@@ -316,12 +316,15 @@ priv fn item_test_name_decode(token: LexToken) -> str fails { Rejected } {
     text
 }
 
-/// A test or prop name is the text inside the quotes with `$` interpolation disabled.
+/// A test or prop name is the text inside the quotes with `$` interpolation disabled, and it
+/// must be non-empty: an empty name would drop the test from listing and execution silently.
 priv fn item_test_name(mut c: ParseCursor, what: str) -> str fails { Rejected } {
     let tok = peek_token(c)
     if !(tok.kind is Tok.Quoted) { fail parse_gap(tok.span.lo, "expected quoted $what name") };
     skip_token(mut c);
-    item_test_name_decode(tok)?
+    let name = item_test_name_decode(tok)?
+    if !test_name_ok(name) { fail parse_gap(tok.span.lo, "a $what name may not be empty") }
+    name
 }
 
 /// Parse a non-empty braced `provide { ... }` item list.

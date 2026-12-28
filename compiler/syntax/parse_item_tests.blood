@@ -75,7 +75,6 @@ test "item test keeps bare dollar-name and braced-dollar text literal" {
     assert item_fixture("test \"$$$$$$HOME\" { true }")?.items[0].name == "$$$$HOME"
     assert item_fixture("test \"$$$$$$$$HOME\" { true }")?.items[0].name == "$$$$HOME"
     assert item_fixture("test \"handles \\\\$$HOME\" { true }")?.items[0].name == "handles \\$$HOME"
-    assert item_fixture("test \"\" { true }")?.items[0].name == ""
 
     let blk = item_fixture("test \"\"\"\n    handles $$HOME\n    and $${USER}\n    \"\"\" { true }")?
     assert blk.items[0].name == "handles $$HOME\nand $${USER}"
@@ -86,6 +85,11 @@ test "item test keeps bare dollar-name and braced-dollar text literal" {
 
     assert !item_accepted("test \"handles \\$$HOME\" { true }")
     assert item_refused("test 'a' { true }", 5)?
+}
+
+test "item test and prop refuse an empty name" {
+    assert item_refused("test \"\" { assert false }", 5)?
+    assert item_refused("prop \"\" (seed: u64) { true }", 5)?
 }
 
 test "property tests take a parenthesized parameter list before the body" {

@@ -544,6 +544,12 @@ pub fn test_attr_known(name: str) -> bool {
     name == "skip" || name == "timeout" || name == "tag" || name == "target" || name == "trials" || name == "seed"
 }
 
+/// Whether a `test` or `prop` name is usable: non-empty, so `test ""` cannot vanish from
+/// listing and execution.
+pub fn test_name_ok(name: str) -> bool {
+    name.len() > 0u64
+}
+
 /// Whether `tag` matches `[a-z0-9_-]+` (1..=128 ASCII bytes).
 pub fn test_tag_ok(tag: str) -> bool {
     if tag.len() == 0u64 || tag.len() > 128u64 { return false }
