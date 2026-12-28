@@ -2,15 +2,18 @@ name: Ratchet diff
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "std/**"
       - "compiler/**"
       - "apps/bdev/**"
       - "pkg/binfmt/**"
+      - "pkg/core/**"
       - "pkg/tar/**"
       - "pkg/verify/**"
       - "blood-lint.json"
       - ".github/actions/build-bdev/**"
+      - "tools/build-bdev.sh"
       - ".github/workflows/ratchet-diff.yml"
       - ".github/release/lib.sh"
       - ".github/release/seed.json"
@@ -22,10 +25,12 @@ on:
       - "compiler/**"
       - "apps/bdev/**"
       - "pkg/binfmt/**"
+      - "pkg/core/**"
       - "pkg/tar/**"
       - "pkg/verify/**"
       - "blood-lint.json"
       - ".github/actions/build-bdev/**"
+      - "tools/build-bdev.sh"
       - ".github/workflows/ratchet-diff.yml"
       - ".github/release/lib.sh"
       - ".github/release/seed.json"
@@ -71,7 +76,7 @@ concurrency:
 jobs:
   ratchet-diff:
     name: ratchet-diff (${{ matrix.ratchet }})
-    if: github.event.repository.private || github.repository == 'anomalyco/blood'
+    if: (github.event.repository.private || github.repository == 'anomalyco/blood') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     strategy:
       fail-fast: false
       matrix:
@@ -115,16 +120,31 @@ jobs:
           INPUT_HEAD_REF: ${{ inputs.head_ref }}
           INPUT_SHADOW: ${{ inputs.shadow }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           echo "has_report=false" >> "$GITHUB_OUTPUT"
 
+          head="${INPUT_HEAD_REF:-HEAD}"
           base="$INPUT_BASE_REF"
           if [ -z "$base" ]; then
             case "$EVENT_NAME" in
-              pull_request) base="$PR_BASE_SHA" ;;
+              pull_request)
+                # GitHub Actions checks out a synthetic 2-parent merge commit (HEAD^1 = target
+                # branch tip, HEAD^2 = PR head). Diffing against HEAD^1 avoids ratcheting
+                # unrelated commits merged into dev when HEAD^1 has advanced past PR_BASE_SHA.
+                if [ "$head" = "HEAD" ] \
+                  && [ -n "$PR_HEAD_SHA" ] \
+                  && [ "$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)" = "$PR_HEAD_SHA" ] \
+                  && [ -z "$(git rev-parse --verify -q HEAD^3 2>/dev/null || true)" ] \
+                  && head_p1=$(git rev-parse --verify -q HEAD^1 2>/dev/null); then
+                  base="$head_p1"
+                else
+                  base="$PR_BASE_SHA"
+                fi
+                ;;
               merge_group) base="$MG_BASE_SHA" ;;
               push)
                 case "$PUSH_BEFORE" in
@@ -149,7 +169,6 @@ jobs:
             esac
           fi
 
-          head="${INPUT_HEAD_REF:-HEAD}"
           # Default to shadow mode on direct events where inputs.shadow is unset.
           shadow="${INPUT_SHADOW:-true}"
 
@@ -159,8 +178,8 @@ jobs:
               args=(ci ratchet-diff --base "$base" --head "$head" --ratchet std-silent-clone --json)
               ;;
             lint)
-              # Scope to std/ and compiler/ until blood lint classifies package.blood unloaded
-              # fixtures (pkg/{http,watch}/refusals/*.blood) without returning not_found.
+              # Scope to std/, compiler/, and pkg/core/ until blood lint classifies package.blood
+              # unloaded fixtures (pkg/{http,watch}/refusals/*.blood) without returning not_found.
               args=(
                 ci ratchet-diff
                 --base "$base"
@@ -169,6 +188,7 @@ jobs:
                 --blood "$SEED_BLOOD"
                 --scope std
                 --scope compiler
+                --scope pkg/core
                 --include-advice
                 --json
               )
