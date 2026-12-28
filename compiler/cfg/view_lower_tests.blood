@@ -1115,7 +1115,7 @@ priv fn vl_b2322_bind_temp(mut x: XOut, arg_ty: blood.TyId, formal_ty: blood.TyI
     }
 }
 
-test "b2322: x_env_edge_len clamps edge_lens and handles out-of-range rows" {
+test "b2322: sig_edge_len clamps edge_lens and handles out-of-range rows" {
     let env = blood.Sigs {
         slot: [], defs: [], sigs: [],
         edges: [
