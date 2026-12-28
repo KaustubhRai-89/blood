@@ -347,6 +347,13 @@ priv fn json_seek(mut b: std.meta.Builder, to_local: str) -> std.meta.Expr {
     quote { $at = $to }
 }
 
+/// Advances `at` to `pos` only when `pos` holds a non-`{` byte, so mismatched opening-token
+/// errors report the token's offset while `{` depth refusals preserve the incoming cursor.
+priv fn json_seek_non_object(mut b: std.meta.Builder, pos: std.meta.Expr) -> std.meta.Expr {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    quote { if $pos < std.slice.len($bytes) && $bytes[$pos] != '{' { $at = $pos } }
+}
+
 /// Reads one token, which must be `token` (`expected` names it in the error).
 priv fn json_expect(
     mut b: std.meta.Builder,
@@ -691,6 +698,12 @@ priv fn json_variant(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, v:
     }
     let steps: std.Vec<std.meta.Step> = std.Vec.new()
     json_no_slots(mut b, cx, plan.slots, mut steps)
+    let (p_bytes, p_at, p_skip) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), cx.skip)
+    let p_val = quote { $(p_skip)($p_bytes, $p_at) }
+    let p_pos = std.meta.local(mut b, "j_vp")
+    let p_seek = json_seek_non_object(mut b, p_pos)
+    let p_norm = std.meta.let_expr(mut b, "j_vp", cx.u64_ty, p_val, p_seek)
+    steps.push(std.meta.Step.Do { expr: json_when_wrapped(mut b, p_norm) })
     if !any_slot && !deny_unknown {
         // Nothing to read: every member of the wrapper's object is skipped by one shared reader.
         let (bytes, at, depth, name) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), cx.name.clone())
@@ -869,7 +882,13 @@ priv fn json_guard_depth(mut b: std.meta.Builder, cx: JsonCx, mut steps: std.Vec
 }
 
 priv fn json_decode_body(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, is_rec: bool, tag: str, deny_unknown: bool, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
-    let steps: std.Vec<std.meta.Step> = [std.meta.Step.Let { name: "j_start", ty: cx.u64_ty, value: std.meta.param(mut b, 1) }]
+    let (bytes, at, skip_ws) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), cx.skip)
+    let start_v = quote { $(skip_ws)($bytes, $at) }
+    let start = std.meta.local(mut b, "j_start")
+    let steps: std.Vec<std.meta.Step> = [
+        std.meta.Step.Let { name: "j_start", ty: cx.u64_ty, value: start_v },
+        std.meta.Step.Do { expr: json_seek_non_object(mut b, start) },
+    ]
     let tail: std.meta.Expr = match std.meta.def_info(s, s.target).shape {
         std.meta.DefShape.Struct { linear: _, fields } => {
             let plan: JsonPlan = json_plan_record(mut b, s, fields, s.target.id, std.Option.Some(s.target))?

@@ -134,20 +134,40 @@ pub fn std.json.Bad.location(b: std.json.Bad, src: [u8]) -> std.json.Location {
     std.json.Location { offset: b.at, line, column }
 }
 
-/// One-line human-readable summary of `b` naming `field` (when set), `expected`, `found`, and `at`.
+/// Escapes `field` with RFC 8259 JSON string escapes (without enclosing quotes) so `Bad.format`
+/// and `Bad.format_in` keep diagnostics on one line.
+priv fn json_escape_field(field: str) -> str {
+    if std.json.find_escape(field, 0) == field.len() {
+        return field.clone()
+    }
+    let quoted = std.json.encode(field)
+    let bytes: [u8] = quoted
+    json_raw_str(bytes[1..bytes.len() - 1])
+}
+
+/// One-line human-readable summary of `b` naming `field` (when set, JSON-escaped), `expected`,
+/// `found`, and `at`.
 pub fn std.json.Bad.format(b: std.json.Bad) -> str {
     match b.field {
         .None => "expected ${b.expected}, found ${b.found} at byte ${b.at}",
-        .Some(f) => "field `${f}`: expected ${b.expected}, found ${b.found} at byte ${b.at}",
+        .Some(f) => {
+            let name = json_escape_field(f)
+            "field `${name}`: expected ${b.expected}, found ${b.found} at byte ${b.at}"
+        },
     }
 }
 
 /// One-line human-readable summary of `b` with one-based `line:column` resolved against `src`.
+/// Escapes `field` (when set) with JSON string escapes so the summary stays on one line.
 pub fn std.json.Bad.format_in(b: std.json.Bad, src: [u8]) -> str {
     let loc: std.json.Location = b.location(src)
     match b.field {
         .None => "expected ${b.expected}, found ${b.found} at ${loc.line}:${loc.column} (byte ${b.at})",
-        .Some(f) => "field `${f}`: expected ${b.expected}, found ${b.found} at ${loc.line}:${loc.column} (byte ${b.at})",
+        .Some(f) => {
+            let name = json_escape_field(f)
+            let pos = "${loc.line}:${loc.column} (byte ${b.at})"
+            "field `${name}`: expected ${b.expected}, found ${b.found} at ${pos}"
+        },
     }
 }
 
