@@ -436,15 +436,15 @@ priv fn call_check_arg_conv(env: Env, mut s: State, r: Request, callee: blood.Sl
     {
         .Some((.PlainBits, .MoveFromIndex))
     } else if !is_recv && omitted_move && !call_fresh_or_owned(env, s, r, e, [])? {
-        // Stored defaults and layer steps replay `SigValue.Const` arguments under `PlainBits` in
-        // `agg_default_call`, so reject non-`PlainBits` omitted-`move` consts at declaration time.
-        let stored_const = (s.elab.in_stored_default || env.subject_kind is .LayerStep)
+        // Layer steps stay on `PlainBits` (top-level args go through `provide_step_call`; only
+        // nested calls replay via `agg_default_call`), as do `SigValue.Const` in stored defaults.
+        let stored_const = s.elab.in_stored_default
             && e.id < env.d.exprs.len()
             && env.d.exprs[e.id] is .Def { target: ref_, type_args }
             && type_args.len() == 0
             && sv_const(env.d, env.sigs, ref_)? is .Some
-        let rule: CallTypeRule = if stored_const { .PlainBits } else { .Bits }
-        .Some((rule, .ConventionMismatch))
+        let plain = env.subject_kind is .LayerStep || stored_const
+        .Some((if plain { .PlainBits } else { .Bits }, .ConventionMismatch))
     } else {
         .None
     }
@@ -462,8 +462,8 @@ priv fn call_check_arg_conv(env: Env, mut s: State, r: Request, callee: blood.Sl
 /// answers it is the check's own: cut the arena back so the body keeps only the ids it wrote.
 /// `actual` is the convention the argument was written with, so the refusal never reads
 /// "by move, but ... move". Callers pass `.Bits` for omitted `move` on ordinary arguments
-/// (matching `blood.own`'s `TypeQ.ImplicitCopy`) and `.PlainBits` for explicit indexed moves
-/// and stored `const` defaults.
+/// (matching `blood.own`'s `TypeQ.ImplicitCopy`) and `.PlainBits` for explicit indexed moves,
+/// layer steps, and stored `const` defaults.
 pub fn call_check_copied(
     env: Env,
     mut s: State,
